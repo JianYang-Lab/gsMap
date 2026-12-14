@@ -200,6 +200,24 @@ def test_expression_cutoffs_match_original_for_all_half_fraction_boundaries():
         np.testing.assert_array_equal(possible[:, None] >= cutoffs[neighbors], expected)
 
 
+def _assert_short_window_pooling(actual, reference, offsets, sums, table):
+    # The short-window kernel adds sections in order. Check this independently
+    # of XLA's reduction tree, including missing slices and post-mean clipping.
+    offsets = np.asarray(offsets)
+    valid = (np.asarray(sums) != 0) & ~np.isnan(offsets)
+    indices = np.clip(np.nan_to_num(offsets), 0, len(table) - 1).astype(np.int32)
+    values = np.where(valid, np.asarray(table)[indices], 0.0)
+    total = np.add.accumulate(values, axis=1, dtype=np.float32)[:, -1]
+    mean = total / np.maximum(valid.sum(axis=1), 1).astype(np.float32)
+    sequential = np.minimum(mean, np.finfo(np.float16).max).astype(np.float16)
+    np.testing.assert_array_equal(np.asarray(actual), sequential, strict=True)
+
+    # JAX 0.12.1 can reassociate the float32 nanmean. Only allow adjacent
+    # float16 results at rounding boundaries, never a change in the zero mask.
+    np.testing.assert_array_equal(actual == 0, reference == 0)
+    np.testing.assert_array_max_ulp(np.asarray(actual), np.asarray(reference), maxulp=1)
+
+
 def test_cpu_table_pooling_matches_nanmean_for_short_and_wide_windows():
     import jax
     import jax.numpy as jnp
@@ -228,7 +246,10 @@ def test_cpu_table_pooling_matches_nanmean_for_short_and_wide_windows():
             sums[-1] = 0
             expected = reference(offsets, sums, table)
             actual = marker_scores._pool_table_scores(offsets, sums, table)
-            np.testing.assert_array_equal(actual, expected)
+            if sections <= 17:
+                _assert_short_window_pooling(actual, expected, offsets, sums, table)
+            else:
+                np.testing.assert_array_equal(actual, expected)
 
 
 def test_score_lookup_uses_exact_float_grid_and_preserves_saturation_and_missing_slices():
@@ -293,7 +314,10 @@ def test_score_lookup_uses_exact_float_grid_and_preserves_saturation_and_missing
         expected = compute_marker_scores_3d_from_cache_jax(
             ranks, idx, weights, *shape, gm, gf, False, minima, True
         )
-        np.testing.assert_array_equal(scores, expected)
+        offsets, sums = marker_scores._slice_score_offsets(
+            ranks, idx, weights, minima, shape, gm, cutoffs
+        )
+        _assert_short_window_pooling(scores, expected, offsets, sums, table)
 
 
 def test_score_lookup_falls_back_without_an_exact_grid():
