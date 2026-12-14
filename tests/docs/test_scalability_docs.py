@@ -377,6 +377,10 @@ def test_e16_full_cli_python_recipes(example_workspace, monkeypatch):
     assert seen[1][0].start_step == seen[1][0].stop_step == "spatial_ldsc"
     assert seen[2][0].start_step == "cauchy"
     assert seen[2][0].downsampling_n_spots_2d == 150000
+    # The report needs the same matrix for Manhattan plots and must use
+    # the processed H5ADs, where mouse symbols have already been converted.
+    assert seen[2][1]["snp_gene_weight_adata_path"] == seen[1][1]["snp_gene_weight_adata_path"]
+    assert not {"h5ad_path", "h5ad_yaml", "h5ad_list_file"} & seen[2][1].keys()
     for config, _ in seen[1:]:
         assert config.trait_name_list == ["IQ", "Height", "MCHC"]
         assert config.ldsc_share_ld is True

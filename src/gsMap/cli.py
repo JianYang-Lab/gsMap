@@ -152,10 +152,9 @@ def cauchy_combination(config: CauchyCombinationConfig):
     Run Cauchy combination test to combine spatial LDSC results across spots.
 
     This step:
-    - Loads spatial LDSC results for a trait
-    - Removes outliers
-    - Performs Cauchy combination test for each annotation
-    - Computes Fisher's exact test for enrichment
+    - Loads per-spot spatial LDSC p-values for each trait
+    - Skips missing values and removes high outliers within each group
+    - Combines the retained p-values by annotation and, when available, by sample
     """
     logger.info(f"Trait: {config.trait_name}")
     logger.info(f"Project: {config.project_name}")

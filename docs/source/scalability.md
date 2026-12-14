@@ -524,11 +524,14 @@ config.downsampling_n_spots_2d = 150000
 ```
 ````
 
+(finish-enrichment-report)=
 ### Example: finish enrichment and the report
 
 After **all three traits** finish, this runs Cauchy enrichment and builds
 the combined report with a 150,000-spot 2D display limit, without recalculating
-embeddings, GSS or spatial LDSC.
+embeddings, GSS or spatial LDSC. The report uses the same SNP × gene weight
+matrix as spatial LDSC for Manhattan plots. It finds the processed H5AD files
+in the project, so do not pass the raw H5AD inputs again.
 
 ````{tab} CLI
 ```bash
@@ -540,6 +543,7 @@ gsmap quick-mode \
     --spatial-key spatial \
     --plot-origin lower \
     --start-step cauchy \
+    --snp-gene-weight-adata-path resources/1000g-hc-grch38-v50-eur/snp_gene_weights.h5ad \
     --sumstats-config-file example_data/example-traits/gwas.yaml \
     --downsampling-n-spots-2d 150000
 ```
@@ -558,6 +562,7 @@ config = QuickModeConfig(
     spatial_key="spatial",
     plot_origin="lower",
     start_step="cauchy",
+    snp_gene_weight_adata_path="resources/1000g-hc-grch38-v50-eur/snp_gene_weights.h5ad",
     sumstats_config_file="example_data/example-traits/gwas.yaml",
     downsampling_n_spots_2d=150000,
 )

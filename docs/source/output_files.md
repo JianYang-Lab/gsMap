@@ -268,6 +268,19 @@ The significance threshold is 0.05 divided by the number of spots with valid
 p-values for that trait before outlier filtering, across all samples for the
 aggregated CSV or within the sample for the per-sample CSV.
 
+```{tip}
+**Refreshing a Quick Mode project from an earlier beta:** Move
+`cauchy_combination/`, `report_data/` and `gsmap_web_report/` to a backup
+location so Quick Mode does not skip the completed steps. Restart with
+`--start-step cauchy`, the same working directory, project name, dataset
+type, annotations, SNP × gene weight matrix, plot settings and all original
+traits. If gsMap computed
+the embeddings, omit the raw H5AD inputs: the report uses the processed
+files listed in `find_latent_metadata.yaml`, including any converted gene
+symbols. See the {ref}`E16.5 example <finish-enrichment-report>`. This reuses the
+existing spatial LDSC results.
+```
+
 ### Sample Cauchy CSV
 
 Same columns as above, plus:
