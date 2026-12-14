@@ -88,7 +88,7 @@ flowchart TB
         S1("1 · Latent representation<br/>Cell + niche embeddings")
         S2("2 · Homogeneous neighbors<br/>Similar cells in spatial context")
         S3("3 · Gene specificity score<br/>GSS calculation")
-        S4("4 · Spatial LDSC<br/>Cell–trait associations")
+    S4("4 · Spatial LDSC<br/>Cell-trait associations")
         S5("5 · Cauchy combination<br/>Region / cell-type associations")
         S1 --> S2 --> S3 --> S4 --> S5
     end
@@ -152,7 +152,7 @@ flowchart TB
     subgraph ASSOCIATION["3 · Test trait associations"]
         D["Cell-specific LD scores"]
         L["Spatial LDSC"]
-        O["Cell–trait associations"]
+        O["Cell-trait associations"]
         D -->|"Cell-specific annotations"| L
         L -->|"Regression test"| O
     end

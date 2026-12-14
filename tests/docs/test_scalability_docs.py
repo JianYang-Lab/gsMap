@@ -108,6 +108,10 @@ def test_overview_connects_neighbors_ranks_and_global_reference():
     text = (SOURCE / "key_concepts.md").read_text()
     diagrams = re.findall(r"```\{mermaid\}\n(.*?)```", text, re.DOTALL)
     assert len(diagrams) == 2
+    # Mermaid uses window.btoa for its layout fallback when switching tabs
+    # before rendering finishes. It cannot encode characters above U+00FF.
+    for diagram in diagrams:
+        diagram.encode("latin-1")
     assert "````{tab} Simplified" in text
     assert "````{tab} Detailed" in text
     assert 'subgraph PIPELINE["Integrated pipeline"]' in diagrams[0]
