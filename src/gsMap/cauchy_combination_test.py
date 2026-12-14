@@ -518,7 +518,8 @@ def remove_outliers_IQR(data, threshold_factor=3.0):
     median = np.median(data)
     q75, q25 = np.percentile(data, [75, 25])
     cutoff = median + threshold_factor * (q75 - q25)
-    mask = data < cutoff
+    # A singleton or constant group lies exactly on its own cutoff.
+    mask = data <= cutoff
     return data[mask], mask
 
 

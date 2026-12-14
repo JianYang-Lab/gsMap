@@ -24,6 +24,7 @@ from gsMap.cauchy_combination_test import (
     _read_metadata,
     _result_frame,
     _summarize_trait_groups,
+    remove_outliers_IQR,
     run_cauchy_on_dataframe,
 )
 from gsMap.spatial_ldsc.backends.ldscore import is_gpu_memory_error
@@ -120,11 +121,37 @@ def test_underflowed_p_values_do_not_turn_a_group_into_p_one(cauchy_inputs, tmp_
     matrix, result = _compact(h5ad, {"t": path}, sample_level=False)
     assert np.isfinite(matrix.values).all()
     group_a = result.set_index("annotation").loc["A"]
-    # Previously the inf values made the outlier filter drop every spot and the group
-    # reported p = 1. Now the legacy IQR filter treats the capped values as outliers
-    # and the remaining spot is tested.
-    assert group_a["total_spots"] == 1
-    assert group_a["p_cauchy"] < 0.05
+    # The five capped scores tie at the cutoff. Each contributes 1/6 of the
+    # combined statistic, so the small-p approximation gives 6/5 * 1e-300.
+    assert group_a["total_spots"] == 6
+    assert group_a["p_cauchy"] == pytest.approx(1.2e-300, rel=1e-12, abs=0)
+
+
+@pytest.mark.parametrize("sample_level", [False, True])
+@pytest.mark.parametrize("n_valid", [1, 6])
+def test_cauchy_retains_singleton_and_identical_scores(
+    cauchy_inputs, tmp_path, sample_level, n_valid
+):
+    h5ad, spots = cauchy_inputs
+    p = np.full(len(spots), 0.001)
+    p[n_valid:6] = np.nan
+    path = tmp_path / "t.csv.gz"
+    _write_ldsc(path, spots, p)
+
+    _, result = _compact(h5ad, {"t": path}, sample_level)
+    group = result[result.annotation == "A"].iloc[0]
+    assert group["total_spots"] == group["sig_spots"] == n_valid
+    assert group["p_cauchy"] == pytest.approx(0.001)
+    assert group["p_median"] == pytest.approx(0.001)
+    assert group["top_95_quantile"] == pytest.approx(3.0)
+
+
+def test_cauchy_excludes_only_scores_above_iqr_cutoff():
+    # Median = 2, IQR = 2, cutoff = 8.
+    scores = np.array([0, 1, 2, 2, 2, 3, 4, 8, 9])
+    filtered, mask = remove_outliers_IQR(scores)
+    np.testing.assert_array_equal(filtered, scores[:-1])
+    np.testing.assert_array_equal(mask, scores <= 8)
 
 
 @pytest.mark.parametrize("sample_level", [False, True])
