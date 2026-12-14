@@ -5,8 +5,46 @@ from types import SimpleNamespace
 import anndata as ad
 import numpy as np
 import pandas as pd
+import pytest
 
-from gsMap.latent2gene.marker_scores import MarkerScoreCalculator
+from gsMap.latent2gene.marker_scores import MarkerScoreCalculator, _neighbor_statistics
+
+
+@pytest.mark.parametrize("dtype", [np.float16, np.float32, np.float64])
+@pytest.mark.parametrize("k", [0, 1, 4, 21, 357, 700])
+def test_neighbor_statistics_match_masked_medians(dtype, k):
+    rng = np.random.default_rng(35)
+    weights = rng.uniform(-0.2, 1, size=(25, k)).astype(dtype)
+    weights[0] = 0
+    weights[1] = 1
+    weights[2, ::2] = np.nan
+    niche = rng.uniform(-1, 1, size=weights.shape).astype(dtype)
+    niche[1, ::3] = np.nan
+    niche[3] = np.nan
+    weights.setflags(write=False)
+    niche.setflags(write=False)
+
+    counts, cells, niches = _neighbor_statistics(weights, niche)
+    valid = weights > 0
+    np.testing.assert_array_equal(counts, valid.sum(axis=1))
+    for values, actual in [(weights, cells), (niche, niches)]:
+        expected = np.full(len(weights), np.nan, dtype=dtype)
+        nonempty = np.any(valid & ~np.isnan(values), axis=1)
+        if nonempty.any():
+            expected[nonempty] = np.nanmedian(
+                np.where(valid[nonempty], values[nonempty], np.nan), axis=1
+            )
+        np.testing.assert_array_equal(actual, expected, strict=True)
+
+
+def test_neighbor_statistics_cross_blocks_without_niche():
+    weights = np.full((3000, 357), 0.5, np.float16)
+    weights[-1] = 0.25
+    weights[0, 0] = 0
+    counts, cells, niches = _neighbor_statistics(weights, None)
+    assert niches is None
+    np.testing.assert_array_equal(counts, [356] + [357] * 2999)
+    np.testing.assert_array_equal(cells, [0.5] * 2999 + [0.25])
 
 
 def test_clear_homogeneous_outputs_removes_only_recalculated_fields() -> None:
@@ -83,7 +121,7 @@ def test_missing_neighbor_is_read_safe_but_remains_invalid_in_anndata() -> None:
             )
 
     calculator.connectivity_builder = ConnectivityBuilder()
-    compute_neighbors, _, _, cell_indices, _ = calculator._find_homogeneous_spots(
+    compute_neighbors, _, cell_indices = calculator._find_homogeneous_spots(
         adata=adata,
         cell_type="A",
         annotation_key="cell_type",

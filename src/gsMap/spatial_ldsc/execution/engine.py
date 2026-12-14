@@ -22,7 +22,10 @@ from rich.progress import (
 )
 
 from gsMap.config import SpatialLDSCConfig
-from gsMap.config.spatial_ldsc_config import resolve_spatial_ldsc_batch_size
+from gsMap.config.spatial_ldsc_config import (
+    ALIGNED_GPU_BATCH_SIZE,
+    resolve_spatial_ldsc_batch_size,
+)
 from gsMap.spatial_ldsc.backends.cpu_sparse import available_cpu_count
 from gsMap.spatial_ldsc.data.chunks import SpatialLDChunkSource
 from gsMap.spatial_ldsc.data.loading import prepare_trait_data
@@ -94,6 +97,33 @@ def _canonicalize_sparse_weight_matrix(matrix):
     matrix.sum_duplicates()
     matrix.sort_indices()
     return matrix
+
+
+def _use_aligned_gpu_batch(config, n_snps: int) -> bool:
+    """Use the measured 128-column path only for a single, roomy V100.
+
+    The shared engine can hold three SNP x cell matrices and their partial
+    moments concurrently. Keep the conservative size for unmeasured or
+    memory-intensive designs, and never probe CUDA in a multi-GPU parent.
+    """
+    if (
+        getattr(config, "ldsc_num_gpus", 1) != 1
+        or not getattr(config, "ldsc_share_ld", False)
+        or getattr(config, "ldsc_regression_backend", "auto") == "jax"
+        or not 1 <= len(getattr(config, "sumstats_config_dict", {})) <= 4
+        or n_snps > 1_500_000
+    ):
+        return False
+    try:
+        import torch
+
+        if not torch.cuda.is_available() or "V100" not in torch.cuda.get_device_name(0):
+            return False
+        free, total = torch.cuda.mem_get_info(0)
+        return total >= 30 << 30 and free >= 8 << 30
+    except (ImportError, OSError, RuntimeError):
+        logger.debug("GPU capacity unavailable; keeping default LDSC batch", exc_info=True)
+        return False
 
 
 class SpatialLDSCEngine:
@@ -223,6 +253,15 @@ class SpatialLDSCEngine:
             platform = ""  # An explicit override needs no device discovery.
             batch_source = "explicit override"
         self.chunk_size = resolve_spatial_ldsc_batch_size(requested_batch, platform)
+        if (
+            requested_batch is None
+            and platform == "gpu"
+            and self.mode == "weight_matrix"
+            and self.baseline_ld.shape[1] == 2
+            and _use_aligned_gpu_batch(self.config, self.snp_gene_weight_adata.n_obs)
+        ):
+            self.chunk_size = ALIGNED_GPU_BATCH_SIZE
+            batch_source = "auto: GPU, aligned V100 shared LD"
         logger.info("Spatial LDSC batch size: %d spots/chunk (%s)", self.chunk_size, batch_source)
 
         # Handle cell indices range if specified

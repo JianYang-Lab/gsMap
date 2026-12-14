@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import multiprocessing
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +14,7 @@ from gsMap.latent2gene.marker_layout import (
     MARKER_SCORE_LAYOUT_VERSION,
     SequentialMarkerRowWriter,
     marker_obs_indices_path,
+    marker_publish_hook,
     open_marker_obs_indices,
 )
 from gsMap.latent2gene.marker_scores import MarkerScoreCalculator
@@ -24,7 +26,9 @@ from gsMap.latent2gene.memmap_io import (
 )
 from gsMap.spatial_ldsc.data.loading import (
     _acquire_shared_marker_cache,
+    _load_marker_matrix,
     load_marker_scores_memmap_format,
+    retain_published_markers,
 )
 
 # Spawned children import torch/JAX/scanpy; this can exceed 10 s on slow filesystems.
@@ -474,6 +478,16 @@ def test_loader_aligns_marker_rows_with_original_annotations_and_coordinates(
     finally:
         loaded.uns["memmap_manager"].close()
 
+    for columns in ([], ["annotation", "absent_column"]):
+        slim = _load_marker_matrix(config, obs_columns=columns)
+        try:
+            assert list(slim.obs.columns) == columns[:1]
+            assert not slim.obsm
+            pd.testing.assert_frame_equal(slim.obs, loaded.obs[columns[:1]])
+            np.testing.assert_array_equal(slim.X, marker_values)
+        finally:
+            slim.uns["memmap_manager"].close()
+
     # The mapping is applied only by the wrapper; the rank-indexed source stays
     # in its original order for safe latent-to-gene reruns.
     unchanged = ad.read_h5ad(source_path)
@@ -616,6 +630,122 @@ def _force_distinct_scratch_with_capacity(monkeypatch):
         "gsMap.latent2gene.memmap_io.shutil.disk_usage",
         lambda path: usage,
     )
+
+
+@pytest.mark.parametrize("fail_link", [True, False])
+def test_quick_mode_scratch_handoff_survives_writer_close_and_errors(
+    tmp_path, monkeypatch, fail_link
+):
+    scratch = tmp_path / "ssd"
+    scratch.mkdir()
+    _force_distinct_scratch_with_capacity(monkeypatch)
+    monkeypatch.setattr(
+        "gsMap.spatial_ldsc.data.loading._paths_share_storage_device", lambda *_: False
+    )
+    config = SimpleNamespace(
+        marker_scores_memmap_path=tmp_path / "marker_scores",
+        concatenated_latent_adata_path=tmp_path / "latent.h5ad",
+        memmap_tmp_dir=scratch,
+        cell_indices_range=(0, 2),
+    )
+    _source_adata(config.concatenated_latent_adata_path)
+    values = np.arange(12, dtype=np.float16).reshape(4, 3)
+    marker = MemMapDense(
+        config.marker_scores_memmap_path, values.shape, num_write_workers=0, tmp_dir=scratch
+    )
+    marker.write_batch(values, 0)
+    inode = marker.data_path.stat().st_ino
+    if fail_link:
+
+        def unsupported(*args):
+            raise OSError("no hard links")
+
+        monkeypatch.setattr("gsMap.spatial_ldsc.data.loading.os.link", unsupported)
+
+    def simulate_stages():
+        assert not marker.attrs.get("complete")
+        marker.publish()
+        assert marker.attrs["complete"]
+        marker_publish_hook.get()(marker)
+        marker.close()
+        assert not marker.data_path.exists()
+        # A subset may use a live cache but should never populate a full copy.
+        a = _load_marker_matrix(config, obs_columns=[])
+        path = Path(a.X.filename)
+        assert a.uns["memmap_manager"].lease.uses_scratch == (not fail_link)
+        if not fail_link:
+            assert path.stat().st_ino == inode
+        np.testing.assert_array_equal(a.X, values)
+        a.uns["memmap_manager"].close()
+        assert path.exists()
+        with _acquire_shared_marker_cache(
+            marker.original_path, scratch, marker.attrs, populate=False
+        ) as lease:
+            assert lease.path.with_suffix(".dat") == path
+        raise RuntimeError("downstream")
+
+    assert marker_publish_hook.get() is None
+    with pytest.raises(RuntimeError, match="downstream"), retain_published_markers():
+        simulate_stages()
+    assert marker_publish_hook.get() is None
+    assert MemMapDense.check_complete(marker.original_path)[0]
+    assert not list(scratch.rglob("*.dat"))
+
+
+def test_rank_copy_stays_readable_until_durable(tmp_path, monkeypatch):
+    _force_distinct_scratch_with_capacity(monkeypatch)
+    rank_path = tmp_path / "ranks.dat"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    rank = MemMapDense(rank_path, (4, 3), num_write_workers=1, tmp_dir=scratch)
+    values = np.arange(12, dtype=np.float16).reshape(4, 3)
+    rank.write_batch(values, slice(0, 4))
+    started = threading.Event()
+    proceed = threading.Event()
+    original = rank._sync_tmp_to_original
+
+    def hold_copy():
+        started.set()
+        assert proceed.wait(10)
+        original()
+
+    monkeypatch.setattr(rank, "_sync_tmp_to_original", hold_copy)
+    try:
+        rank.publish(overlap_copy=True)
+        assert started.wait(5)
+        assert not MemMapDense.check_complete(rank_path)[0]
+        assert not rank.memmap.flags.writeable
+        np.testing.assert_array_equal(rank.memmap, values)
+    finally:
+        proceed.set()
+        rank.close()
+    assert MemMapDense.check_complete(rank_path)[0]
+    np.testing.assert_array_equal(np.fromfile(rank_path, "f2").reshape(values.shape), values)
+    assert not rank.tmp_subdir.exists()
+
+
+@pytest.mark.parametrize("action", ["finish_copy", "close", "abort"])
+def test_failed_rank_copy_never_publishes_or_retries(tmp_path, monkeypatch, action):
+    _force_distinct_scratch_with_capacity(monkeypatch)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    path = tmp_path / "rank.dat"
+    rank = MemMapDense(path, (4, 3), num_write_workers=0, tmp_dir=scratch)
+    attempts = []
+
+    def fail_copy(*args, **kwargs):
+        del args, kwargs
+        attempts.append(1)
+        raise OSError("copy failed")
+
+    monkeypatch.setattr("gsMap.latent2gene.memmap_io.shutil.copyfileobj", fail_copy)
+    rank.publish(overlap_copy=True)
+    with pytest.raises(OSError, match="copy failed"):
+        getattr(rank, action)()
+    rank.close()
+    assert attempts == [1]
+    assert not MemMapDense.check_complete(path)[0]
+    assert not rank.tmp_subdir.exists()
 
 
 def test_rank_publish_retains_scratch_and_syncs_project_once(tmp_path, monkeypatch):

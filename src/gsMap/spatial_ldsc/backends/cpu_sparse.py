@@ -2,24 +2,12 @@
 
 from __future__ import annotations
 
-import os
-
 import numpy as np
 from numba import config as numba_config
 from numba import get_num_threads, njit, prange, set_num_threads
 from scipy import sparse
 
-
-def available_cpu_count() -> int:
-    """Bound concurrency by CPU affinity and any explicit Slurm task allocation."""
-    try:
-        count = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        count = os.cpu_count() or 1
-    task_cpus = os.environ.get("SLURM_CPUS_PER_TASK", "")
-    if task_cpus.isdigit() and int(task_cpus) > 0:
-        count = min(count, int(task_cpus))
-    return max(1, count)
+from gsMap.utils.cpu import available_cpu_count
 
 
 @njit(nogil=True, cache=True)

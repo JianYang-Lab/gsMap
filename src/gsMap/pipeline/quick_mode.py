@@ -1,5 +1,6 @@
 import logging
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from gsMap.cauchy_combination_test import run_Cauchy_combination
@@ -12,8 +13,10 @@ from gsMap.config.quick_mode_config import check_report_done
 from gsMap.config.spatial_ldsc_config import check_spatial_ldsc_done
 from gsMap.find_latent import run_find_latent_representation
 from gsMap.latent2gene import run_latent_to_gene
+from gsMap.latent2gene.entry_point import _rank_ready_hook
 from gsMap.logging_config import logged_stage
 from gsMap.report import run_report
+from gsMap.spatial_ldsc.data.loading import retain_published_markers
 from gsMap.spatial_ldsc.spatial_ldsc_jax import run_spatial_ldsc_jax
 
 logger = logging.getLogger("gsMap.pipeline")
@@ -145,6 +148,20 @@ def run_quick_mode(config: QuickModeConfig):
 
         logger.info(f"Step 1 completed in {format_duration(time.time() - start_time)}")
 
+    reuse = start_idx <= 1 and stop_idx >= 2 and getattr(config, "memmap_tmp_dir", None)
+    with ExitStack() as resources:
+        if reuse:
+            resources.enter_context(retain_published_markers())
+        _run_downstream(config, start_idx, stop_idx, resources)
+
+    logger.info(
+        f"Pipeline completed successfully in {format_duration(time.time() - pipeline_start_time)}"
+    )
+
+
+def _run_downstream(
+    config: QuickModeConfig, start_idx: int, stop_idx: int, resources: ExitStack
+) -> None:
     # Step 2: Latent to Gene
     if start_idx <= 1 <= stop_idx:
         logger.info("=== Step 2: Latent to Gene Mapping ===")
@@ -153,6 +170,22 @@ def run_quick_mode(config: QuickModeConfig):
         if check_latent2gene_done(config):
             logger.info("Latent to gene mapping already done. Skipping...")
             warn_if_outputs_differ("latent2gene", config.latent2gene_config)
+        elif stop_idx >= 4 and getattr(config, "use_gpu", False) and config.sumstats_config_dict:
+
+            def on_rank_ready():
+                from gsMap.report.report_data import prefetch_report_umap
+
+                resources.enter_context(
+                    prefetch_report_umap(
+                        config, n_traits=len(config.sumstats_config_dict), during_markers=True
+                    )
+                )
+
+            token = _rank_ready_hook.set(on_rank_ready)
+            try:
+                run_latent_to_gene(config.latent2gene_config)
+            finally:
+                _rank_ready_hook.reset(token)
         else:
             run_latent_to_gene(config.latent2gene_config)
 
@@ -187,6 +220,12 @@ def run_quick_mode(config: QuickModeConfig):
         else:
             # Update config to run only remaining traits
             sldsc_config.sumstats_config_dict = traits_remaining
+            if stop_idx >= 4:
+                from gsMap.report.report_data import prefetch_report_umap
+
+                resources.enter_context(
+                    prefetch_report_umap(config, n_traits=len(traits_remaining))
+                )
             run_spatial_ldsc_jax(sldsc_config)
 
         logger.info(f"Step 3 completed in {format_duration(time.time() - start_time)}")
@@ -225,7 +264,3 @@ def run_quick_mode(config: QuickModeConfig):
             )
 
         logger.info(f"Step 5 completed in {format_duration(time.time() - start_time)}")
-
-    logger.info(
-        f"Pipeline completed successfully in {format_duration(time.time() - pipeline_start_time)}"
-    )

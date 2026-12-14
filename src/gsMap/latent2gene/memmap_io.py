@@ -15,6 +15,7 @@ import threading
 import time
 import traceback
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -287,6 +288,7 @@ class MemMapDense:
         self.shape = shape
         self.dtype = dtype
         self.mode = mode
+        self.filesystem_type: str | None = None
         self.num_write_workers = num_write_workers
         if self.num_write_workers < 0:
             raise ValueError("num_write_workers cannot be negative")
@@ -295,6 +297,7 @@ class MemMapDense:
         self.using_tmp = False
         self.tmp_path = None
         self._published = False
+        self._copy_future = None
         self._closed = False
         self._writers_stopped = False
         self._write_fd: int | None = None
@@ -482,6 +485,7 @@ class MemMapDense:
 
         file_bytes = int(np.prod(self.shape, dtype=np.int64)) * np.dtype(self.dtype).itemsize
         storage_layout = _prepare_memmap_data_file(self.data_path, file_bytes)
+        self.filesystem_type = str(storage_layout["filesystem_type"])
         memmap_mode = "r+" if storage_layout["automatic_striping"] else "w+"
         self.memmap = np.memmap(
             self.data_path,
@@ -731,6 +735,8 @@ class MemMapDense:
             if "dtype" in meta and not isinstance(meta["dtype"], str):
                 meta["dtype"] = np.dtype(self.dtype).name
             _atomic_write_json(self.meta_path, meta)
+            # A downstream scratch reader may acquire this matrix before close().
+            self._attrs = meta
 
             logger.info(f"Marked MemMapDense at {self.path} as complete")
 
@@ -823,17 +829,31 @@ class MemMapDense:
             logger.info("Memmap writer threads stopped")
         self._writers_stopped = True
 
-    def publish(self, metadata_updates: dict | None = None) -> None:
-        """Finalize output and publish one sequential copy while retaining scratch.
+    def finish_copy(self) -> None:
+        """Require a successful project copy before publishing dependent outputs."""
+        if self._copy_future is not None and not self._published:
+            started = time.perf_counter()
+            try:
+                self._copy_future.result()
+            except BaseException:
+                # Never remove the scratch path underneath an active copy
+                # if the waiting thread is interrupted.
+                if self._copy_future.done():
+                    self._dispose()
+                raise
+            self._published = True
+            logger.info(
+                f"Project checkpoint ready: {self.original_path}; "
+                f"exposed copy wait={time.perf_counter() - started:.2f}s"
+            )
 
-        A newly generated rank matrix uses this method before marker scoring so
-        its project-side checkpoint is durable while the existing scratch
-        mapping remains available for immediate reuse.
-        """
+    def publish(self, metadata_updates: dict | None = None, *, overlap_copy: bool = False) -> None:
+        """Seal local output, optionally overlapping the project copy with rank reads."""
         if self._closed:
             raise RuntimeError("Cannot publish a closed MemMapDense")
         if self.mode not in ("w", "r+"):
             return
+        self.finish_copy()
         if self._published:
             if metadata_updates:
                 raise RuntimeError("Cannot update metadata after a memmap was published")
@@ -841,6 +861,16 @@ class MemMapDense:
 
         self._stop_writer_threads()
         self.mark_complete(metadata_updates=metadata_updates)
+        if self.using_tmp and overlap_copy:
+            # All writer threads have stopped, scratch is durable, and only
+            # this immutable mapping is read while the project file is copied.
+            self.memmap.flags.writeable = False
+            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rank-copy")
+            try:
+                self._copy_future = pool.submit(self._sync_tmp_to_original)
+            finally:
+                pool.shutdown(wait=False)
+            return
         if self.using_tmp:
             self._sync_tmp_to_original()
         self._published = True
@@ -863,7 +893,9 @@ class MemMapDense:
 
         if self.mode in ("w", "r+"):
             self.publish(metadata_updates=metadata_updates)
+        self._dispose()
 
+    def _dispose(self) -> None:
         self._close_memmap_handle()
         self._cleanup_tmp()
         self._closed = True
@@ -875,9 +907,8 @@ class MemMapDense:
         logger.info("Aborting incomplete MemMapDense output")
         if self.mode in ("w", "r+"):
             self._stop_writer_threads()
-        self._close_memmap_handle()
-        self._cleanup_tmp()
-        self._closed = True
+        self.finish_copy()
+        self._dispose()
 
     def __enter__(self):
         return self

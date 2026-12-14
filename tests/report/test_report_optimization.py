@@ -385,8 +385,11 @@ def test_annotation_schema_export_is_small_canonical_palette(tmp_path):
 def test_available_cpu_count_prefers_slurm_allocation(monkeypatch):
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "7")
     monkeypatch.setenv("SLURM_CPUS_ON_NODE", "64")
+    monkeypatch.setattr("os.sched_getaffinity", lambda _: set(range(16)), raising=False)
 
     assert _available_cpu_count() == 7
+    monkeypatch.setattr("os.sched_getaffinity", lambda _: {1, 2}, raising=False)
+    assert _available_cpu_count() == 2
 
 
 def test_report_worker_count_uses_existing_cpu_configuration(monkeypatch):
@@ -420,8 +423,8 @@ def test_nonfinite_precomputed_umap_is_recomputed_from_embedding(monkeypatch):
         calls.append(("umap", None))
         target.obsm["X_umap"] = expected.copy()
 
-    monkeypatch.setattr("gsMap.report.report_data.sc.pp.neighbors", fake_neighbors)
-    monkeypatch.setattr("gsMap.report.report_data.sc.tl.umap", fake_umap)
+    monkeypatch.setattr("scanpy.pp.neighbors", fake_neighbors)
+    monkeypatch.setattr("scanpy.tl.umap", fake_umap)
 
     result = _calculate_umap_from_embeddings(adata, "emb_cell")
 
@@ -438,8 +441,8 @@ def test_finite_precomputed_umap_is_reused(monkeypatch):
     def fail_if_called(*args, **kwargs):
         raise AssertionError("finite precomputed UMAP should be reused")
 
-    monkeypatch.setattr("gsMap.report.report_data.sc.pp.neighbors", fail_if_called)
-    monkeypatch.setattr("gsMap.report.report_data.sc.tl.umap", fail_if_called)
+    monkeypatch.setattr("scanpy.pp.neighbors", fail_if_called)
+    monkeypatch.setattr("scanpy.tl.umap", fail_if_called)
 
     result = _calculate_umap_from_embeddings(adata, "emb_cell")
 
@@ -495,7 +498,7 @@ def test_batched_pcc_matches_independent_trait_correlations():
     np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-6)
 
 
-def test_pcc_sample_reader_honors_sequential_marker_row_layout(tmp_path):
+def test_pcc_sample_reader_honors_sequential_marker_row_layout(tmp_path, monkeypatch):
     latent_dir = tmp_path / "latent_to_gene"
     latent_dir.mkdir()
     source_path = latent_dir / "concatenated_latent_adata.h5ad"
@@ -559,6 +562,44 @@ def test_pcc_sample_reader_honors_sequential_marker_row_layout(tmp_path):
         sample.marker_scores,
         marker_values[[1, 3, 0, 2]][:, [1, 0]],
     )
+
+    # A fresh report reuses its metadata. The plotting wrapper must apply the
+    # permutation once, not mutate the coordinates/PCC index or reopen the atlas.
+    from gsMap.report import report_data as rd
+    from gsMap.spatial_ldsc.data import loading
+
+    config.spatial_key = None
+    config.sample_h5ad_dict = {"sample": source_path}
+    config.web_report_dir = tmp_path / "web"
+    config.report_data_dir = tmp_path / "report_data"
+    manager = rd.ReportDataManager(config)
+    manager.ldsc_results = ldsc_results.iloc[::-1]
+    manager.prepare_base_metadata()
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Source metadata should not be read twice")
+
+    monkeypatch.setattr(rd, "read_h5ad_metadata", unexpected)
+    monkeypatch.setattr(loading, "read_h5ad_metadata", unexpected)
+    try:
+        shared = _load_gss_pcc_sample(
+            config,
+            manager.ldsc_results,
+            manager.report_data_dir,
+            source_adata=manager._source_metadata,
+        )
+        np.testing.assert_array_equal(shared.marker_scores, sample.marker_scores)
+        assert shared.annotations.tolist() == sample.annotations.tolist()
+        _, manager.gss_adata = rd._load_gss_for_report_plots(
+            config, manager.ldsc_results, source_adata=manager._source_metadata
+        )
+        assert manager.gss_adata.obs_names.tolist() == ["spot_c", "spot_a", "spot_d", "spot_b"]
+        assert manager.coords.index.tolist() == obs_names
+        assert manager._source_metadata.obs_names.tolist() == obs_names
+        np.testing.assert_array_equal(manager.gss_adata.X, marker_values)
+    finally:
+        manager.close()
+    assert manager._source_metadata is None
 
 
 def test_load_gwas_data_can_select_columns_and_calculate_p(tmp_path):

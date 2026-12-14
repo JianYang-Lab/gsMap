@@ -7,6 +7,7 @@ depend on each cell's LD scores, and each trait retains its own SNP blocks.
 from __future__ import annotations
 
 import numpy as np
+from numba import njit
 from scipy import sparse as sp
 
 
@@ -24,6 +25,17 @@ def supports_moments(sparse, prepared):
             for d in prepared
         )
     )
+
+
+@njit(cache=True, nogil=True)
+def _project_ordered_rows(indptr, indices, values, rows, n, genes):
+    """Accumulate W[rows].T @ N in float64, without copying the selected CSR."""
+    out = np.zeros(genes, np.float64)
+    for i, row in enumerate(rows):
+        weight = np.float64(n[i])
+        for j in range(indptr[row], indptr[row + 1]):
+            out[indices[j]] += weight * values[j]
+    return out
 
 
 def prepare_moment_design(sparse, prepared, n_blocks):
@@ -53,8 +65,10 @@ def prepare_moment_design(sparse, prepared, n_blocks):
             or idx.dtype.kind not in "iu"
             or idx.min() < 0
             or idx.max() >= sparse.shape[0]
-            or (not np.all(idx[1:] > idx[:-1]) and len(np.unique(idx)) != size)
         ):
+            raise ValueError("Invalid trait SNP mapping")
+        ordered = np.all(idx[1:] > idx[:-1])
+        if not ordered and len(np.unique(idx)) != size:
             raise ValueError("Invalid trait SNP mapping")
         if d["baseline"].shape != (size, 3):
             raise ValueError("Invalid baseline shape")
@@ -70,11 +84,23 @@ def prepare_moment_design(sparse, prepared, n_blocks):
         total = np.asarray(d["baseline_sum"], dtype=np.float32)
         y = np.asarray(d["chisq"], dtype=np.float32)
         positions[t, :size] = idx
-        features[t, :, :size] = np.stack(
-            [n, d["baseline"][:, 0], d["baseline"][:, 1], y, total, np.maximum(d["w_ld"], 1)]
-        )
-        projections.append(np.asarray(sparse[idx].T @ n.astype(np.float64)).ravel() / size)
-        offsets.append(np.mean(n.astype(np.float64) * total))
+        tile = features[t, :, :size]
+        tile[0] = n
+        tile[1:3] = d["baseline"][:, :2].T
+        tile[3] = y
+        tile[4] = total
+        np.maximum(d["w_ld"], 1, out=tile[5])
+        n64 = n.astype(np.float64)
+        if ordered:
+            projection = _project_ordered_rows(
+                sparse.indptr, sparse.indices, sparse.data, idx, n, sparse.shape[1]
+            )
+        else:
+            # SciPy's gather is preferable for scattered rows. Never reorder
+            # trait SNPs, which would change the jackknife block membership.
+            projection = np.asarray(sparse[idx].T @ n64).ravel()
+        projections.append(projection / size)
+        offsets.append(np.mean(n64 * total))
         numerators.append(10000 * (np.mean(y, dtype=np.float64) - 1))
         nbars.append(nbar)  # never recompute the pre-truncation Nbar
     return dict(

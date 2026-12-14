@@ -18,6 +18,8 @@ import shutil
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,7 +27,6 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import plotly
-import scanpy as sc
 import scipy.sparse as sp
 from joblib.externals.loky import ProcessPoolExecutor
 from joblib.externals.loky.backend.context import get_context
@@ -44,6 +45,12 @@ from gsMap.latent2gene.marker_layout import open_marker_obs_indices
 from gsMap.latent2gene.memmap_io import MemMapDense
 from gsMap.report.diagnosis import convert_z_to_p, filter_snps, load_gwas_data
 from gsMap.report.diagnostic_io import read_diagnostic_expression
+from gsMap.report.diagnostic_plots import (
+    _render_sample_gene_batch_task,
+)
+from gsMap.report.diagnostic_plots import (
+    _render_single_sample_gene_plot_task as _render_single_sample_gene_plot_task,
+)
 from gsMap.report.spatial_payload import (
     SPATIAL_PAYLOAD_VERSION,
     _categorical_schema,
@@ -54,15 +61,16 @@ from gsMap.report.spatial_payload import (
 )
 from gsMap.report.table_io import read_metadata_companion, write_metadata
 from gsMap.report.trait_metadata import trait_payload_current, trait_payload_js
+from gsMap.report.umap_layout import _calculate_umap_from_embeddings
 from gsMap.report.visualize import (
     estimate_plotly_point_size,
 )
-from gsMap.spatial_ldsc.io import (
-    acquire_marker_scores_memmap,
-    load_marker_scores_memmap_format,
-)
+from gsMap.spatial_ldsc.data.loading import _load_marker_matrix
+from gsMap.spatial_ldsc.io import acquire_marker_scores_memmap
 from gsMap.utils.atomic_io import atomic_output, atomic_write_text
-from gsMap.utils.h5ad import read_h5ad_metadata, read_obsm_rows
+from gsMap.utils.cpu import available_cpu_count
+from gsMap.utils.h5ad import read_h5ad_metadata, read_obsm_rows, read_sampled_obs
+from gsMap.utils.matrix_io import pread_into, read_row_runs
 
 logger = logging.getLogger(__name__)
 
@@ -129,20 +137,11 @@ def _cauchy_collection_signature(config, traits) -> dict:
 def _available_cpu_count() -> int:
     """Return the CPU count assigned to this process, including under SLURM."""
 
-    for variable in ("SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON_NODE"):
-        value = os.environ.get(variable)
-        if value:
-            try:
-                count = int(value)
-            except ValueError:
-                continue
-            if count > 0:
-                return count
-
-    try:
-        return max(1, len(os.sched_getaffinity(0)))
-    except (AttributeError, OSError):
-        return max(1, os.cpu_count() or 1)
+    count = available_cpu_count()
+    node_budget = os.environ.get("SLURM_CPUS_ON_NODE", "")
+    if node_budget.isdigit() and int(node_budget) > 0:
+        count = min(count, int(node_budget))
+    return count
 
 
 def _report_worker_count(report_config: QuickModeConfig, ceiling: int) -> int:
@@ -183,6 +182,130 @@ class _GssPccSample:
     annotations: pd.Series
 
 
+_prefetched_umap = ContextVar("gsmap_prefetched_umap", default=None)
+
+
+def _needs_layout_worker(sample):
+    data, _, niche_key = sample
+    return (
+        data.n_obs >= 10_000
+        and sum(getattr(a, "nbytes", 0) for a in data.obsm.values()) <= 128 << 20
+        and (
+            "X_umap" not in data.obsm
+            or (niche_key in data.obsm and "X_umap_niche" not in data.obsm)
+        )
+    )
+
+
+@dataclass
+class _LayoutJob:
+    sample: tuple
+    pending: dict
+    workers: int
+
+    def active_workers(self):
+        return min(self.workers, sum(not f.done() for f in self.pending.values()))
+
+    def done(self):
+        return self.active_workers() == 0
+
+    def result(self):
+        data, _, _ = self.sample
+        for key, future in self.pending.items():
+            data.obsm[key] = future.result()
+        # Attach the labels only in the parent. Both coordinate arrays are
+        # now present and will be reused without recomputing neighbors.
+        return _compute_umap_layout(*self.sample)
+
+
+def _submit_layout(sample, budget):
+    data, cell_key, niche_key = sample
+    missing = {
+        dest: key
+        for dest, key in (("X_umap", cell_key), ("X_umap_niche", niche_key))
+        if key in data.obsm and dest not in data.obsm
+    }
+    workers = min(len(missing), budget, 2 if data.n_obs >= 20_000 else 1)
+    pool = _diagnostic_plot_pool(workers)
+    try:
+        # Send one embedding per job, not full observations, expression or GWAS.
+        pending = {}
+        for dest, key in missing.items():
+            part = ad.AnnData(shape=(data.n_obs, 0), obsm={key: data.obsm[key]})
+            pending[dest] = pool.submit(_calculate_umap_from_embeddings, part, key, dest)
+    except BaseException:
+        pool.shutdown(wait=True, kill_workers=True)
+        raise
+    return pool, _LayoutJob(sample, pending, workers)
+
+
+def _same_layout_inputs(before, after):
+    """The marker step rewrites the H5AD. Reuse only the identical sampled embeddings."""
+    old, old_cell, old_niche = before
+    new, cell, niche = after
+    if (cell, niche) != (old_cell, old_niche) or not old.obs_names.equals(new.obs_names):
+        return False
+    keys = set(old.obsm) | set(new.obsm)
+    return all(
+        key in old.obsm
+        and key in new.obsm
+        and old.obsm[key].dtype == new.obsm[key].dtype
+        and np.array_equal(old.obsm[key], new.obsm[key])
+        for key in keys
+    )
+
+
+@contextmanager
+def prefetch_report_umap(config, *, n_traits: int, during_markers: bool = False):
+    """Overlap a fresh layout with GPU marker scoring or shared LDSC on spare CPUs."""
+    if _prefetched_umap.get() is not None:
+        yield
+        return
+    cpus = _available_cpu_count()
+    required = max(
+        min(n_traits, getattr(config, "ldsc_gwas_workers", 1)),
+        min(4, getattr(config, "ldsc_read_workers", 1)) + 1,
+        1 if getattr(config, "use_gpu", False) else getattr(config, "ldsc_compute_workers", 1),
+    )
+    if during_markers:
+        # Keep room for the neighbor query, rank I/O and host compute pipeline.
+        required = max(required, 6, getattr(config, "mkscore_compute_workers", 1))
+    if (
+        cpus <= required
+        or not getattr(config, "ldsc_share_ld", False)
+        or getattr(config, "ldsc_num_gpus", 1) != 1
+        or _report_worker_count(config, ceiling=4) < 4
+        or not 10_000 <= getattr(config, "downsampling_n_spots_umap", 0) <= 100_000
+        or not config.concatenated_latent_adata_path.is_file()
+        or (config.report_data_dir / "umap_data.csv").is_file()
+    ):
+        yield
+        return
+    try:
+        signature = _umap_layout_signature(config)
+        sample = _load_umap_sample(config)
+        ready = sample is not None and _needs_layout_worker(sample)
+        if ready:
+            pool, job = _submit_layout(sample, cpus - required)
+        del sample
+    except (OSError, ValueError, KeyError, RuntimeError, ImportError):
+        # A speculative report read must not prevent the science stages
+        # from finishing. Normal report preparation will retry and diagnose.
+        logger.debug("UMAP prefetch unavailable; deferring to report generation", exc_info=True)
+        ready = False
+    if not ready:
+        yield
+        return
+    token = _prefetched_umap.set((signature, job))
+    try:
+        step = "marker scoring" if during_markers else "shared LDSC"
+        logger.info(f"Computing report UMAP alongside {step} with {job.workers} CPU workers")
+        yield
+    finally:
+        _prefetched_umap.reset(token)
+        pool.shutdown(wait=True, kill_workers=not job.done())
+
+
 class ReportDataManager:
     def __init__(self, report_config: QuickModeConfig):
         self.report_config = report_config
@@ -207,6 +330,7 @@ class ReportDataManager:
         self.traits = []
         self.sample_names = []
         self.coords = None
+        self._source_metadata = None
         self.is_3d = False
         self.z_axis = None
         self.spatial_3d_coordinate_info = None
@@ -217,10 +341,12 @@ class ReportDataManager:
         self.gss_adata = None
         self.chrom_tick_positions = None
         self.umap_info = None
+        self._umap_job = self._umap_sample = None
         self.spatial_3d_info = None
 
     def close(self):
         """Release resources and close file handles."""
+        self._source_metadata = None
         if self.gss_adata is not None:
             logger.info("Closing GSS AnnData and memory maps...")
             if "memmap_manager" in self.gss_adata.uns:
@@ -233,9 +359,47 @@ class ReportDataManager:
             return False
         return all(f.is_file() and f.stat().st_size > 0 for f in files)
 
+    def _start_umap(self):
+        """Overlap Scanpy compilation and layout with independent report steps."""
+        config = self.report_config
+        if (
+            _report_worker_count(config, ceiling=4) < 4
+            or len(self.ldsc_results) < 10_000
+            or config.downsampling_n_spots_umap > 100_000
+            or self._is_step_complete(
+                [
+                    self.report_data_dir / "umap_data.csv",
+                    self.report_data_dir / "umap_coordinates_manifest.json",
+                ]
+            )
+        ):
+            return None
+        early = _prefetched_umap.get()
+        if early is not None and early[0] == _umap_layout_signature(config):
+            self._umap_job = early[1]
+            return None  # Pipeline context owns the pool and handles cleanup.
+        sample = _load_umap_sample(config)
+        if sample is None:
+            return None
+        if early is not None and _same_layout_inputs(early[1].sample, sample):
+            # Use current metadata, never labels from a pre-marker checkpoint.
+            self._umap_job = early[1]
+            self._umap_job.sample = sample
+            return None
+        if not _needs_layout_worker(sample):
+            self._umap_sample = sample
+            return None
+        pool, self._umap_job = _submit_layout(sample, _report_worker_count(config, 6) - 3)
+        data = sample[0]
+        logger.info(
+            f"Started UMAP layout for {data.n_obs:,} spots with {self._umap_job.workers} CPU workers"
+        )
+        return pool
+
     def run(self):
         """Orchestrate the report data preparation."""
         logger.info("Starting report data preparation...")
+        pool = None
         step_timings: dict[str, float] = {}
         try:
             steps = (
@@ -254,6 +418,8 @@ class ReportDataManager:
                 started = time.perf_counter()
                 logger.info(f"Report step started: {step_name}")
                 step_function()
+                if step_name == "base metadata":
+                    pool = self._start_umap()
                 elapsed = time.perf_counter() - started
                 step_timings[step_name] = elapsed
                 logger.info(f"Report step completed: {step_name} in {elapsed:.2f}s")
@@ -266,7 +432,12 @@ class ReportDataManager:
             logger.info(f"  Data files: {self.report_data_dir}")
             logger.info(f"  Web report: {self.web_report_dir}")
         finally:
-            self.close()
+            try:
+                if pool is not None:
+                    pool.shutdown(wait=True, kill_workers=not self._umap_job.done())
+            finally:
+                self._umap_job = self._umap_sample = None
+                self.close()
 
         return self.web_report_dir
 
@@ -280,7 +451,16 @@ class ReportDataManager:
 
         # 2. Load coordinates
         if self.coords is None:
-            self.coords, self.is_3d, self.z_axis = _load_coordinates(self.report_config)
+            # Keep the atlas index in source order for PCC and the later marker
+            # wrapper. Never retain the expression, neighbors or spatial arrays.
+            source = read_h5ad_metadata(
+                self.report_config.concatenated_latent_adata_path,
+                obs_columns=["sample_name", *self.report_config.annotation_list[:1]],
+                obsm_keys=[self.report_config.spatial_key],
+            )
+            self.coords, self.is_3d, self.z_axis = _load_coordinates(self.report_config, source)
+            source.obsm.clear()
+            self._source_metadata = source
             self.spatial_3d_coordinate_info = self.coords.attrs.get("spatial_3d_coordinate_info")
 
         # Export base metadata as JS if needed (usually handled in finalizing or per-sample)
@@ -321,6 +501,7 @@ class ReportDataManager:
             self.report_config,
             self.ldsc_results,
             self.report_data_dir,
+            source_adata=self._source_metadata,
         )
         self.common_spots = sample.common_spots
         self.analysis_spots = sample.analysis_spots
@@ -338,7 +519,7 @@ class ReportDataManager:
 
         center_started = time.perf_counter()
         gss_mean = sample.marker_scores.mean(axis=0).astype(np.float32)
-        gss_centered = (sample.marker_scores - gss_mean).astype(np.float32)
+        gss_centered = (sample.marker_scores - gss_mean).astype(np.float32, copy=False)
         gss_ssq = np.einsum(
             "ij,ij->j",
             gss_centered,
@@ -514,6 +695,8 @@ class ReportDataManager:
             target_gene_indices=target_gene_indices,
             target_genes=target_genes,
         )
+        # Populate pandas' lazy hash table before sharing this index across threads.
+        _ = weight_context.snp_index.is_unique
 
         max_workers = min(_report_worker_count(self.report_config, ceiling=4), len(traits_to_run))
         logger.info(
@@ -689,6 +872,10 @@ class ReportDataManager:
                 self.common_spots, self.gss_adata = _load_gss_for_report_plots(
                     self.report_config,
                     self.ldsc_results,
+                    # A fresh PCC run already aligned these two inputs. Cached
+                    # plot metadata alone does not guarantee a marker match.
+                    common_spots=self.common_spots if self.analysis_spots is not None else None,
+                    source_adata=self._source_metadata,
                 )
             return self.gss_adata
 
@@ -703,6 +890,7 @@ class ReportDataManager:
             self.report_data_dir,
             self._is_step_complete,
             load_gss_for_plots,
+            reserved_workers=self._umap_job.active_workers() if self._umap_job else 0,
         )
 
     def collect_cauchy_results(self):
@@ -756,24 +944,36 @@ class ReportDataManager:
         umap_js = self.js_data_dir / "umap_data.js"
         manifest_path = self.report_data_dir / "umap_coordinates_manifest.json"
         signature = _umap_input_signature(self.report_config, self.metadata)
+        layout = None
         self.umap_info = None
         if self._is_step_complete([umap_file, manifest_path]):
             try:
                 manifest = json.loads(manifest_path.read_text())
                 if (
                     isinstance(manifest, dict)
-                    and manifest.get("inputs") == signature
+                    and isinstance(manifest.get("inputs"), dict)
                     and manifest.get("output") == _report_file_signature(umap_file)
                     and isinstance(manifest.get("umap_info"), dict)
                 ):
-                    self.umap_info = manifest["umap_info"]
-                    logger.info("UMAP coordinates and trait values are current.")
-            except (OSError, ValueError) as error:
+                    if manifest["inputs"] == signature:
+                        self.umap_info = manifest["umap_info"]
+                        logger.info("UMAP coordinates and trait values are current.")
+                    elif _layout_inputs(manifest["inputs"]) == _layout_inputs(signature):
+                        layout = _cached_umap_layout(
+                            umap_file, manifest["umap_info"], self.report_config.annotation_list
+                        )
+                        logger.info("Reusing UMAP coordinates; refreshing trait values")
+            except (OSError, ValueError, KeyError) as error:
                 logger.debug(f"Rebuilding UMAP data after an unreadable manifest: {error}")
 
         if self.umap_info is None:
+            if getattr(self, "_umap_job", None) is not None:
+                layout = self._umap_job.result()
+                logger.info("Background UMAP layout ready; attaching report traits")
+            elif getattr(self, "_umap_sample", None) is not None:
+                layout = _compute_umap_layout(*self._umap_sample)
             self.umap_info = _prepare_umap_data(
-                self.report_config, self.metadata, self.report_data_dir
+                self.report_config, self.metadata, self.report_data_dir, layout
             )
             if self.umap_info is None:
                 # A removed embedding/source must not resurrect an old browser payload.
@@ -865,165 +1065,38 @@ class ReportDataManager:
         )
 
 
-def _render_single_sample_gene_plot_task(task_data: dict):
-    """
-    Parallel task to render single-sample Expression or GSS plot.
-    Creates a single plot for one gene in one sample.
-    """
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.colors as mcolors
-    import matplotlib.pyplot as plt
-
-    gene = task_data["gene"]
-    sample_name = task_data["sample_name"]
-    plot_type = task_data["plot_type"]
-    coords = task_data["coords"]
-    values = task_data["values"]
-    output_path = Path(task_data["output_path"])
-    fig_width = task_data.get("fig_width", 6.0)
-    dpi = task_data.get("dpi", 150)
-
-    if coords is None or values is None or len(coords) == 0:
-        raise ValueError(f"No data for {gene} in {sample_name}")
-
-    custom_colors = [
-        "#313695",
-        "#4575b4",
-        "#74add1",
-        "#abd9e9",
-        "#e0f3f8",
-        "#fee090",
-        "#fdae61",
-        "#f46d43",
-        "#d73027",
-    ]
-    custom_cmap = mcolors.LinearSegmentedColormap.from_list("custom_cmap", custom_colors)
-
-    fig, ax = plt.subplots(figsize=(fig_width, fig_width))
-
-    from gsMap.report.visualize import estimate_matplotlib_scatter_marker_size
-
-    geometry = task_data.get("geometry", {})
-    point_size = estimate_matplotlib_scatter_marker_size(ax, coords, **geometry)
-    point_size = min(max(point_size, 1), 200)
-
-    vmin = 0
-    with np.errstate(all="ignore"):
-        non_nan_values = values[np.isfinite(values)] if len(values) > 0 else np.array([])
-        vmax = np.percentile(non_nan_values, 99.5) if len(non_nan_values) > 0 else 1.0
-
-    if not np.isfinite(vmax) or vmax <= vmin:
-        vmax = vmin + 1.0
-
-    scatter = ax.scatter(
-        coords[:, 0],
-        coords[:, 1],
-        c=values,
-        cmap=custom_cmap,
-        s=point_size,
-        vmin=vmin,
-        vmax=vmax,
-        marker="o",
-        edgecolors="none",
-        rasterized=True,
-    )
-
-    if task_data.get("plot_origin", "upper") == "upper":
-        ax.invert_yaxis()
-
-    ax.axis("off")
-    ax.set_aspect("equal")
-
-    cbar = fig.colorbar(scatter, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label("Expression" if plot_type == "exp" else "GSS", fontsize=10)
-    ax.set_title(
-        f"{gene} - {'Expression' if plot_type == 'exp' else 'GSS'}",
-        fontsize=12,
-        fontweight="bold",
-    )
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp.png")
-    temporary.unlink(missing_ok=True)
-    try:
-        # A scatter is clipped to its axes and cannot enlarge the tight bbox.
-        # Lay out labels/colorbar without drawing millions of markers twice.
-        fig.set_dpi(dpi)
-        scatter.set_visible(False)
-        fig.canvas.draw()
-        tight_bbox = fig.get_tightbbox(fig.canvas.get_renderer()).padded(
-            matplotlib.rcParams["savefig.pad_inches"]
-        )
-        scatter.set_visible(True)
-        fig.savefig(
-            temporary,
-            dpi=dpi,
-            bbox_inches=tight_bbox,
-            facecolor="white",
-            pil_kwargs={"compress_level": 1},
-        )
-        os.replace(temporary, output_path)
-    finally:
-        plt.close(fig)
-        temporary.unlink(missing_ok=True)
-    return True
-
-
-def _render_single_sample_gene_pair_task(task_data: dict):
-    """Render expression and GSS once for a unique sample-gene pair."""
-
-    common = {
-        "gene": task_data["gene"],
-        "sample_name": task_data["sample_name"],
-        "coords": task_data["coords"],
-        "plot_origin": task_data.get("plot_origin", "upper"),
-        "fig_width": task_data.get("fig_width", 6.0),
-        "dpi": task_data.get("dpi", 150),
-        "geometry": task_data.get("geometry", {}),
-    }
-    _render_single_sample_gene_plot_task(
-        {
-            **common,
-            "plot_type": "exp",
-            "values": task_data["exp_values"],
-            "output_path": task_data["exp_output_path"],
-        }
-    )
-    _render_single_sample_gene_plot_task(
-        {
-            **common,
-            "plot_type": "gss",
-            "values": task_data["gss_values"],
-            "output_path": task_data["gss_output_path"],
-        }
-    )
-    return True
-
-
-def _render_sample_gene_batch_task(task_data: dict):
-    """Send shared coordinates once per gene batch, not once per figure pair."""
-    for index, request in enumerate(task_data["requests"]):
-        _render_single_sample_gene_pair_task(
-            {
-                **request,
-                "coords": task_data["coords"],
-                "geometry": task_data["geometry"],
-                "plot_origin": task_data["plot_origin"],
-                "fig_width": task_data.get("fig_width", 6.0),
-                "dpi": task_data.get("dpi", 150),
-                "exp_values": task_data["expression"][:, index],
-                "gss_values": task_data["markers"][:, index],
-            }
-        )
-    gc.collect()
-    return True
-
-
 # =============================================================================
 # UMAP Calculation Functions
 # =============================================================================
+
+
+def _sample_row_groups(sample_names: pd.Series):
+    """Group positions once; pandas preserves the input order within each group."""
+    return sample_names.groupby(sample_names, observed=True, sort=False).indices
+
+
+def _common_spot_ids(source: pd.Index, results: pd.Index) -> np.ndarray:
+    """Preserve intersect1d's sorted, unique ID order for reproducible sampling."""
+    # Sorting both inputs and the concatenation is costly for millions of
+    # barcodes. Stable sort exploits the long ordered runs within each section.
+    common = source.intersection(results, sort=False)
+    return np.sort(common.to_numpy(), kind="stable")
+
+
+def _pcc_spots(source: pd.Index, results: pd.DataFrame, requested: int | None):
+    """Preserve the sorted sampling population without a second atlas-scale join."""
+    if requested and len(source) > requested and source.is_unique and source.equals(results.index):
+        order = np.argsort(source.to_numpy(), kind="stable")
+        common = source.to_numpy()[order]
+        # Take the labels by the same permutation; keep categorical order, which
+        # affects the deterministic sampling draws when sample counts are tied.
+        labels = pd.Series(results["sample_name"].array.take(order))
+    else:
+        common = _common_spot_ids(source, results.index)
+        if not requested or len(common) <= requested:
+            return common, common
+        labels = results.loc[common, "sample_name"]
+    return common, _stratified_subsample(common, labels, requested)
 
 
 def _stratified_subsample(
@@ -1054,8 +1127,11 @@ def _stratified_subsample(
 
     # Calculate proportional samples per group
     selected_spots = []
+    groups = _sample_row_groups(sample_names)
     for sample_name, count in sample_counts.items():
-        sample_spots = spot_names[sample_names == sample_name]
+        if count == 0:
+            continue
+        sample_spots = spot_names[groups[sample_name]]
         # Proportional allocation
         n_select = max(1, int(np.ceil(n_samples * count / n_samples_total)))
         n_select = min(n_select, len(sample_spots))
@@ -1071,57 +1147,45 @@ def _stratified_subsample(
     return selected_spots
 
 
-def _calculate_umap_from_embeddings(
-    adata: ad.AnnData,
-    embedding_key: str,
-    umap_key: str = "X_umap",
-) -> np.ndarray:
-    if umap_key in adata.obsm:
-        coordinates = np.asarray(adata.obsm[umap_key])
-        finite_rows = np.isfinite(coordinates).all(axis=1)
-        if finite_rows.all():
-            logger.info(
-                f"Using pre-computed '{umap_key}' from adata.obsm, skipping neighbors + UMAP."
-            )
-            return coordinates.copy()
+def _cached_umap_layout(path, info, annotations):
+    """Keep only verified coordinates and labels, never a previous trait column."""
+    columns = ["spot", "sample_name", "umap_cell_x", "umap_cell_y"]
+    if info["has_niche"]:
+        columns.extend(["umap_niche_x", "umap_niche_y"])
+    labels = {"spot", "sample_name", *annotations}
+    selected = set(columns) | labels
+    frame = pd.read_csv(path, usecols=selected.__contains__, dtype=str, keep_default_na=False)
+    if (
+        not set(columns).issubset(frame)
+        or len(frame) != info["n_points"]
+        or not frame["spot"].is_unique
+    ):
+        raise ValueError("Invalid UMAP layout in report cache")
+    return frame, info
 
-        logger.warning(
-            f"Pre-computed '{umap_key}' contains "
-            f"{np.count_nonzero(~finite_rows):,}/{len(finite_rows):,} non-finite rows; "
-            f"recomputing a coherent UMAP from '{embedding_key}'."
-        )
 
-    embedding = np.asarray(adata.obsm[embedding_key])
-    if not np.isfinite(embedding).all():
-        nonfinite_values = int(np.count_nonzero(~np.isfinite(embedding)))
-        raise ValueError(
-            f"Embedding '{embedding_key}' contains {nonfinite_values:,} non-finite values; "
-            "cannot calculate UMAP."
-        )
-
-    logger.info(f"Calculating UMAP for {embedding_key} with {adata.n_obs} spots using scanpy...")
-    sc.pp.neighbors(adata, use_rep=embedding_key)
-    sc.tl.umap(adata)
-
-    coordinates = np.asarray(adata.obsm["X_umap"]).copy()
-    if not np.isfinite(coordinates).all():
-        raise ValueError(f"Calculated UMAP for '{embedding_key}' contains non-finite values.")
-    if umap_key != "X_umap":
-        adata.obsm[umap_key] = coordinates
-    return coordinates
+def _layout_inputs(signature):
+    return {
+        key: value
+        for key, value in signature.items()
+        if key not in {"traits", "available_traits", "trait_values"}
+    }
 
 
 def _prepare_umap_data(
-    report_config: QuickModeConfig, metadata: pd.DataFrame, report_dir: Path
+    report_config: QuickModeConfig, metadata: pd.DataFrame, report_dir: Path, layout=None
 ) -> dict | None:
-    """
-    Prepare UMAP data from cell and niche embeddings.
+    """Calculate the layout and attach current trait results."""
+    if layout is None:
+        sample = _load_umap_sample(report_config)
+        if sample is None:
+            return None
+        layout = _compute_umap_layout(*sample)
+    return _write_umap_data(report_config, metadata, report_dir, *layout)
 
-    Returns dict with umap_cell, umap_niche (optional), and metadata for visualization.
-    """
-    logger.info("Preparing UMAP data from embeddings...")
 
-    # Load concatenated adata
+def _load_umap_sample(report_config):
+    """Read only the selected observations and embeddings."""
     adata_path = report_config.concatenated_latent_adata_path
     if not adata_path.exists():
         logger.warning(f"Concatenated adata not found at {adata_path}")
@@ -1130,27 +1194,18 @@ def _prepare_umap_data(
     # Get embedding keys from config
     cell_emb_key = getattr(report_config, "latent_representation_cell", "emb_cell")
     niche_emb_key = getattr(report_config, "latent_representation_niche", None)
-    adata = read_h5ad_metadata(
-        adata_path,
-        obs_columns=["sample_name", *report_config.annotation_list],
-        include_var=False,
-    )
-
-    # Stratified subsampling
     n_subsample = report_config.downsampling_n_spots_umap
-    spot_names = adata.obs_names.values
-    sample_names = adata.obs["sample_name"]
 
-    if len(spot_names) > n_subsample:
-        logger.info(f"Stratified subsampling from {len(spot_names)} to {n_subsample} spots...")
-        selected_spots = _stratified_subsample(spot_names, sample_names, n_subsample)
-        adata_sub = adata[selected_spots].copy()
-    else:
-        adata_sub = adata.copy()
-        selected_spots = spot_names
+    def select_rows(samples):
+        if len(samples) > n_subsample:
+            logger.info(
+                f"Stratified subsampling from {len(samples):,} to {n_subsample:,} spots..."
+            )
+        return _stratified_subsample(np.arange(len(samples)), samples, n_subsample)
 
-    logger.info(f"Using {len(selected_spots)} spots for UMAP calculation")
-    original_rows = adata.obs_names.get_indexer(selected_spots)
+    obs, original_rows = read_sampled_obs(adata_path, report_config.annotation_list, select_rows)
+    adata_sub = ad.AnnData(obs=obs)
+    logger.info(f"Using {len(obs):,} spots for UMAP calculation")
     adata_sub.obsm.update(
         read_obsm_rows(
             adata_path,
@@ -1158,10 +1213,13 @@ def _prepare_umap_data(
             original_rows,
         )
     )
-    del adata
     if cell_emb_key not in adata_sub.obsm:
         logger.warning(f"Cell embedding '{cell_emb_key}' not found in adata.obsm")
         return None
+    return adata_sub, cell_emb_key, niche_emb_key
+
+
+def _compute_umap_layout(adata_sub, cell_emb_key, niche_emb_key):
     has_niche = niche_emb_key is not None and niche_emb_key in adata_sub.obsm
 
     # Calculate UMAPs
@@ -1192,20 +1250,38 @@ def _prepare_umap_data(
         umap_metadata["umap_niche_x"] = umap_niche[:, 0]
         umap_metadata["umap_niche_y"] = umap_niche[:, 1]
 
-    # Add all annotation columns
-    for anno in report_config.annotation_list:
-        if anno in adata_sub.obs.columns:
+    for anno in adata_sub.obs.columns:
+        if anno != "sample_name":
             # Fill NaN with 'NaN' and convert to string to avoid sorting errors
             umap_metadata[anno] = adata_sub.obs[anno].astype(str).fillna("NaN").values
 
+    return umap_metadata, {
+        "has_niche": has_niche,
+        "cell_emb_key": cell_emb_key,
+        "niche_emb_key": niche_emb_key,
+        "n_points": len(umap_metadata),
+        "point_size_cell": float(point_size_cell),
+        "point_size_niche": float(point_size_niche) if point_size_niche is not None else None,
+        "default_opacity": 0.7,
+    }
+
+
+def _write_umap_data(report_config, metadata, report_dir, umap_metadata, info):
+    info["downsampling_n_spots_umap"] = report_config.downsampling_n_spots_umap
     # Add trait -log10(p) values from metadata if available (vectorized join)
     traits = report_config.trait_name_list
     available_traits = [t for t in traits if t in metadata.columns]
     if available_traits:
-        # Prepare trait data: ensure 'spot' is a column and is string type
-        trait_data = metadata[available_traits].copy()
-        trait_data["spot"] = metadata["spot"].astype(str)
-        umap_metadata = umap_metadata.merge(trait_data, on="spot", how="left")
+        # Gather sampled rows first. Never duplicate an atlas × all traits table.
+        source = pd.Index(metadata["spot"].astype(str))
+        positions = source.get_indexer(umap_metadata["spot"])
+        trait_data = pd.DataFrame(
+            {
+                trait: metadata[trait].array.take(positions, allow_fill=True)
+                for trait in available_traits
+            }
+        )
+        umap_metadata = pd.concat([umap_metadata, trait_data], axis=1)
 
         # Keep 1 decimal precision for trait values and handle non-numeric data
         for trait in available_traits:
@@ -1220,16 +1296,7 @@ def _prepare_umap_data(
     _atomic_to_csv(umap_metadata, report_dir / "umap_data.csv", index=False)
     logger.info(f"UMAP data saved with {len(umap_metadata)} points")
 
-    return {
-        "has_niche": has_niche,
-        "cell_emb_key": cell_emb_key,
-        "niche_emb_key": niche_emb_key,
-        "n_points": len(umap_metadata),
-        "downsampling_n_spots_umap": n_subsample,
-        "point_size_cell": float(point_size_cell),
-        "point_size_niche": float(point_size_niche) if point_size_niche is not None else None,
-        "default_opacity": 0.7,
-    }
+    return info
 
 
 def _prepare_3d_visualization(
@@ -1319,7 +1386,9 @@ def _derive_section_plane_coordinates(
     return coordinates[:, 0], coordinates[:, 1], section_planes
 
 
-def _load_coordinates(report_config: QuickModeConfig) -> tuple[pd.DataFrame, bool, int | None]:
+def _load_coordinates(
+    report_config: QuickModeConfig, adata_concat: ad.AnnData | None = None
+) -> tuple[pd.DataFrame, bool, int | None]:
     """
     Load spatial coordinates from concatenated adata.
 
@@ -1330,12 +1399,13 @@ def _load_coordinates(report_config: QuickModeConfig) -> tuple[pd.DataFrame, boo
 
     logger.info(f"Loading coordinates from {report_config.concatenated_latent_adata_path}")
 
-    adata_concat = read_h5ad_metadata(
-        report_config.concatenated_latent_adata_path,
-        obs_columns=["sample_name"],
-        obsm_keys=[report_config.spatial_key],
-        include_var=False,
-    )
+    if adata_concat is None:
+        adata_concat = read_h5ad_metadata(
+            report_config.concatenated_latent_adata_path,
+            obs_columns=["sample_name"],
+            obsm_keys=[report_config.spatial_key],
+            include_var=False,
+        )
     sample_info = adata_concat.obs[["sample_name"]]
 
     # For scRNA-seq, spatial_key is None — no spatial coordinates available
@@ -1422,15 +1492,18 @@ def _load_coordinates(report_config: QuickModeConfig) -> tuple[pd.DataFrame, boo
 def _load_gss_for_report_plots(
     report_config: QuickModeConfig,
     ldsc_results: pd.DataFrame,
+    *,
+    common_spots: np.ndarray | None = None,
+    source_adata: ad.AnnData | None = None,
 ) -> tuple[np.ndarray, ad.AnnData]:
     """Load the full marker wrapper only when diagnostic plots require it."""
 
     logger.info("Loading the full GSS wrapper for diagnostic plots...")
-    gss_adata = load_marker_scores_memmap_format(
-        report_config,
-        populate_cache=False,
+    gss_adata = _load_marker_matrix(
+        report_config, populate_cache=False, obs_columns=[], source_adata=source_adata
     )
-    common_spots = np.intersect1d(gss_adata.obs_names, ldsc_results.index)
+    if common_spots is None:
+        common_spots = _common_spot_ids(gss_adata.obs_names, ldsc_results.index)
     if len(common_spots) == 0:
         raise ValueError("No common spots found between GSS and LDSC results.")
     logger.info(f"Common spots (GSS and LDSC): {len(common_spots):,}")
@@ -1457,7 +1530,9 @@ def _read_marker_score_rows(
     sorted_marker_rows = marker_rows[io_order]
     row_bytes = shape[1] * dtype.itemsize
     source_bytes = len(marker_rows) * row_bytes
-    task_rows = 256
+    if marker_rows.min() < 0 or marker_rows.max() >= shape[0]:
+        raise IndexError("Marker row is outside the source matrix")
+    task_rows = min(256, max(1, (8 << 20) // max(1, row_bytes)))
     tasks = [
         (start, min(start + task_rows, len(marker_rows)))
         for start in range(0, len(marker_rows), task_rows)
@@ -1471,31 +1546,18 @@ def _read_marker_score_rows(
         start, stop = bounds
         source_rows = sorted_marker_rows[start:stop]
         destination_rows = io_order[start:stop]
-        local_index = 0
-        while local_index < len(source_rows):
-            run_stop = local_index + 1
-            while (
-                run_stop < len(source_rows)
-                and source_rows[run_stop] == source_rows[run_stop - 1] + 1
-            ):
-                run_stop += 1
-
-            first_row = int(source_rows[local_index])
-            run_length = run_stop - local_index
-            raw = os.pread(
-                file_descriptor,
-                run_length * row_bytes,
-                first_row * row_bytes,
-            )
-            expected_bytes = run_length * row_bytes
-            if len(raw) != expected_bytes:
-                raise OSError(
-                    f"Short marker-score read at row {first_row:,}: "
-                    f"received {len(raw):,}/{expected_bytes:,} bytes"
-                )
-            block = np.frombuffer(raw, dtype=dtype).reshape(run_length, shape[1])
-            output[destination_rows[local_index:run_stop]] = block[:, gene_positions]
-            local_index = run_stop
+        # One bounded staging buffer per active worker. Read only requested
+        # runs, then gather the genes once instead of once per scattered row.
+        block = np.empty((len(source_rows), shape[1]), dtype=dtype)
+        if callable(getattr(os, "preadv", None)):
+            read_row_runs(file_descriptor, source_rows, block)
+        else:
+            for i, row in enumerate(source_rows):
+                raw = os.pread(file_descriptor, row_bytes, int(row) * row_bytes)
+                if len(raw) != row_bytes:
+                    raise OSError(f"Short marker-score read at row {row:,}")
+                block[i] = np.frombuffer(raw, dtype=dtype)
+        output[destination_rows] = np.take(block, gene_positions, axis=1)
         return stop - start
 
     completed = 0
@@ -1533,6 +1595,65 @@ def _read_marker_score_rows(
 _DIAGNOSTIC_READ_WORKERS_PER_SAMPLE = 8
 
 
+def _is_direct_marker_memmap(matrix):
+    return (
+        isinstance(matrix, np.memmap)
+        and isinstance(matrix.base, mmap.mmap)
+        and matrix.offset == 0
+        and matrix.flags.c_contiguous
+    )
+
+
+_DIAGNOSTIC_CACHE_BYTES = 512 << 20
+_DIAGNOSTIC_STREAM_MIN_BYTES = 1 << 30
+
+
+def _project_diagnostic_markers(adata, genes, n_samples, requested_rows):
+    """Read interleaved sections once for a nearly complete atlas rebuild.
+
+    Keep marker order (not H5AD order), with only the genes needed by the
+    diagnostic plots. Small jobs and partial rebuilds use per-sample gathers.
+    """
+    matrix = adata.X
+    if (
+        n_samples < 8
+        or requested_rows < 0.9 * adata.n_obs
+        or not _is_direct_marker_memmap(matrix)
+        or not callable(getattr(os, "preadv", None))
+        or matrix.nbytes < _DIAGNOSTIC_STREAM_MIN_BYTES
+        or not genes
+        or len(genes) * matrix.shape[0] * matrix.itemsize > _DIAGNOSTIC_CACHE_BYTES
+    ):
+        return adata
+    columns = adata.var_names.get_indexer(genes)
+    if np.any(columns < 0):
+        return adata  # Defer to per-section expression availability checks.
+    started = time.perf_counter()
+    values = np.empty((matrix.shape[0], len(genes)), dtype=matrix.dtype)
+    row_bytes = matrix.shape[1] * matrix.itemsize
+    batch = max(1, (8 << 20) // row_bytes)
+    with Path(matrix.filename).open("rb") as source:
+
+        def read_block(start):
+            stop = min(start + batch, matrix.shape[0])
+            block = np.empty((stop - start, matrix.shape[1]), dtype=matrix.dtype)
+            pread_into(source.fileno(), block, start * row_bytes)
+            values[start:stop] = block[:, columns]
+
+        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="report-gss-stream") as pool:
+            for _ in pool.map(read_block, range(0, matrix.shape[0], batch)):
+                pass
+
+    logger.info(
+        f"Read {matrix.nbytes / 2**30:.2f} GiB in marker order for {n_samples:,} sections "
+        f"in {time.perf_counter() - started:.2f}s; kept {len(genes):,} genes "
+        f"({values.nbytes / 2**20:.1f} MiB)"
+    )
+    return ad.AnnData(
+        X=values, obs=pd.DataFrame(index=adata.obs_names), var=pd.DataFrame(index=genes)
+    )
+
+
 def _read_diagnostic_marker_values(gss_adata, spots, genes, n_workers: int = 1):
     """Gather diagnostic genes in caller order with sequential source-row I/O.
 
@@ -1541,12 +1662,7 @@ def _read_diagnostic_marker_values(gss_adata, spots, genes, n_workers: int = 1):
     The wrapper's observation order already matches its marker-file row order.
     """
     matrix = gss_adata.X
-    if (
-        isinstance(matrix, np.memmap)
-        and isinstance(matrix.base, mmap.mmap)
-        and matrix.offset == 0
-        and matrix.flags.c_contiguous
-    ):
+    if _is_direct_marker_memmap(matrix):
         rows = gss_adata.obs_names.get_indexer(spots)
         columns = gss_adata.var_names.get_indexer(genes)
         if np.any(rows < 0) or np.any(columns < 0):
@@ -1561,6 +1677,8 @@ def _load_gss_pcc_sample(
     report_config: QuickModeConfig,
     ldsc_results: pd.DataFrame,
     report_dir: Path,
+    *,
+    source_adata: ad.AnnData | None = None,
 ) -> _GssPccSample:
     """Load exactly one deterministic marker-score sample for report PCC."""
 
@@ -1572,10 +1690,11 @@ def _load_gss_pcc_sample(
             f"Marker score at {marker_path} is incomplete or corrupted. Please recompute."
         )
 
-    source_adata = read_h5ad_metadata(
-        report_config.concatenated_latent_adata_path,
-        obs_columns=["sample_name", *report_config.annotation_list],
-    )
+    if source_adata is None:
+        source_adata = read_h5ad_metadata(
+            report_config.concatenated_latent_adata_path,
+            obs_columns=report_config.annotation_list[:1],
+        )
     row_order = None
     try:
         shape = (source_adata.n_obs, source_adata.n_vars)
@@ -1585,19 +1704,14 @@ def _load_gss_pcc_sample(
                 f"AnnData shape {shape}"
             )
 
-        common_spots = np.intersect1d(source_adata.obs_names, ldsc_results.index)
+        common_spots, analysis_spots = _pcc_spots(
+            source_adata.obs_names, ldsc_results, report_config.downsampling_n_spots_pcc
+        )
         if len(common_spots) == 0:
             raise ValueError("No common spots found between GSS and LDSC results.")
         logger.info(f"Common spots (GSS and LDSC): {len(common_spots):,}")
 
-        analysis_spots = common_spots
-        requested_spots = report_config.downsampling_n_spots_pcc
-        if requested_spots and len(common_spots) > requested_spots:
-            analysis_spots = _stratified_subsample(
-                common_spots,
-                ldsc_results.loc[common_spots, "sample_name"],
-                requested_spots,
-            )
+        if len(analysis_spots) < len(common_spots):
             logger.info(
                 f"Stratified subsampled {len(analysis_spots):,}/{len(common_spots):,} "
                 "spots for PCC calculation."
@@ -1678,6 +1792,25 @@ def _load_gss_pcc_sample(
     )
 
 
+def _marker_group_medians(scores: np.ndarray, rows: np.ndarray) -> np.ndarray:
+    """Exact medians for one annotation without a full float64 GSS copy."""
+    medians = np.zeros(scores.shape[1], dtype=np.float64)
+    # Work in small gene tiles even if nearly all spots share one annotation.
+    # A strict majority of zeros fixes the median; exactly half still requires
+    # the mean of both central values. Preserve pandas' float64 arithmetic.
+    width = max(1, (8 << 20) // (len(rows) * scores.itemsize))
+    for start in range(0, scores.shape[1], width):
+        block = scores[rows, start : start + width]
+        if not np.isfinite(block).all():
+            medians[start : start + width] = np.nanmedian(block.astype(np.float64), axis=0)
+            continue
+        active = np.flatnonzero(2 * np.count_nonzero(block, axis=0) >= len(rows))
+        if active.size:
+            values = np.ascontiguousarray(block[:, active].T, dtype=np.float64)
+            medians[start + active] = np.median(values, axis=1, overwrite_input=True)
+    return medians
+
+
 def _calculate_gene_annotation_stats(
     marker_scores: np.ndarray,
     analysis_spots: np.ndarray,
@@ -1687,7 +1820,17 @@ def _calculate_gene_annotation_stats(
     """Assign each gene to the annotation with the largest median GSS."""
 
     gss_frame = pd.DataFrame(marker_scores, index=analysis_spots, columns=gene_names)
-    grouped_gss = gss_frame.groupby(annotations, observed=True).median()
+    groups = gss_frame.groupby(annotations, observed=True)
+    if marker_scores.dtype == np.float16 and groups.ngroups:
+        # Let pandas align annotation labels and determine categorical tie order.
+        labels = groups.size().index
+        grouped_gss = pd.DataFrame(
+            [_marker_group_medians(marker_scores, groups.indices[label]) for label in labels],
+            index=labels,
+            columns=gene_names,
+        )
+    else:
+        grouped_gss = groups.median()
     gene_stats = pd.DataFrame(
         {
             "gene": grouped_gss.columns,
@@ -1810,14 +1953,26 @@ def _save_metadata(
     """Save metadata and coordinates to CSV."""
     logger.info("Saving metadata and coordinates...")
 
-    common_indices = ldsc_results.index.intersection(coords.index)
-    ldsc_subset = ldsc_results.loc[common_indices]
-    cols_to_use = ldsc_subset.columns.difference(coords.columns)
-    metadata = pd.concat([coords.loc[common_indices], ldsc_subset[cols_to_use]], axis=1)
-
-    metadata.index.name = "spot"
-    metadata = metadata.reset_index()
-    metadata = metadata.loc[:, ~metadata.columns.duplicated()]
+    if "spot" in coords or "spot" in ldsc_results:
+        raise ValueError("Report spot IDs must be the index, not a data column")
+    if not coords.index.is_unique:
+        raise ValueError("Duplicate spot IDs in report coordinates")
+    if not coords.index.equals(ldsc_results.index):
+        if not ldsc_results.index.is_unique:
+            raise ValueError("Duplicate spot IDs in report association results")
+        common = ldsc_results.index.intersection(coords.index)
+        coords = coords.loc[common]
+        ldsc_results = ldsc_results.loc[common]
+    # Keep the LDSC row order and the existing coordinate-first column order.
+    # Build one independent frame instead of repeatedly copying all traits.
+    cols_to_use = ldsc_results.columns.difference(coords.columns)
+    metadata = pd.DataFrame(
+        {
+            "spot": coords.index,
+            **{column: coords[column].array for column in coords},
+            **{column: ldsc_results[column].array for column in cols_to_use},
+        }
+    )
     write_metadata(metadata, report_dir / "spot_metadata.csv")
 
     return metadata
@@ -1876,6 +2031,29 @@ def _write_spatial_coordinate_info(path: Path, coordinate_info: dict | None) -> 
     )
 
 
+def _manhattan_gene_labels(matrix, genes):
+    """First maximum in gene order, but only for rows with a weight above 1."""
+    if not sp.issparse(matrix):
+        return np.where(matrix.max(axis=1) > 1, genes[matrix.argmax(axis=1)], "None")
+
+    matrix = matrix.tocsr(copy=False)
+    if not matrix.has_canonical_format:
+        matrix = matrix.copy()
+        matrix.sum_duplicates()
+    # Ignore implicit zeros: no such entry can pass the strict >1 cutoff.
+    # reduceat must skip empty rows. Minimum column breaks ties like argmax.
+    labels = np.full(matrix.shape[0], "None", dtype=object)
+    nonempty = np.flatnonzero(np.diff(matrix.indptr))
+    if nonempty.size:
+        starts = matrix.indptr[nonempty]
+        maxima = np.maximum.reduceat(matrix.data, starts)
+        candidate = matrix.data == np.repeat(maxima, np.diff(matrix.indptr)[nonempty])
+        winners = np.minimum.reduceat(np.where(candidate, matrix.indices, matrix.shape[1]), starts)
+        keep = maxima > 1
+        labels[nonempty[keep]] = genes[winners[keep]]
+    return labels
+
+
 def _prepare_manhattan_for_trait(
     report_config: QuickModeConfig,
     trait: str,
@@ -1929,20 +2107,27 @@ def _prepare_manhattan_for_trait(
     if weight_rows.size == 0:
         raise ValueError(f"No finite GWAS Z-scores remain for {trait}")
 
-    gwas_subset = gwas_data.iloc[selected_gwas_positions].reset_index(drop=True).copy()
-    gwas_subset = gwas_subset.drop(columns=[c for c in ["CHR", "BP", "P"] if c in gwas_subset])
+    # Select on a narrow frame before gathering all source columns. Keep the
+    # same P sort (including ties), then restore weight order, not P order.
+    scores = convert_z_to_p(
+        pd.DataFrame({"SNP": weight_context.snp_index.to_numpy()[weight_rows], "Z": z_values})
+    )
+    selected = filter_snps(scores.sort_values("P"), SUBSAMPLE_SNP_NUMBER=50000)
+    if weight_context.snp_index.is_unique:
+        positions = np.sort(selected.index.to_numpy())
+    else:
+        positions = np.flatnonzero(scores["SNP"].isin(selected))
+    weight_rows = weight_rows[positions]
+    gwas_plot_data = gwas_data.iloc[selected_gwas_positions[positions]].reset_index(drop=True)
     # The legacy merge placed the join key first even when a source file stored SNP
     # later in its schema. Preserve that stable report CSV contract.
-    gwas_subset = gwas_subset[["SNP", *[c for c in gwas_subset.columns if c != "SNP"]]]
-    gwas_subset["SNP"] = weight_context.snp_index.to_numpy()[weight_rows]
-    gwas_subset["Z"] = z_values
-    gwas_subset = convert_z_to_p(gwas_subset)
-    gwas_subset["CHR"] = weight_context.chromosome[weight_rows]
-    gwas_subset["BP"] = weight_context.base_pair[weight_rows]
-    gwas_subset["_weight_row"] = weight_rows
-
-    snps2plot_ids = filter_snps(gwas_subset.sort_values("P"), SUBSAMPLE_SNP_NUMBER=50000)
-    gwas_plot_data = gwas_subset[gwas_subset["SNP"].isin(snps2plot_ids)].copy()
+    columns = [c for c in gwas_plot_data if c not in {"SNP", "CHR", "BP", "P"}]
+    gwas_plot_data = gwas_plot_data[["SNP", *columns]].copy()
+    for column in ("SNP", "Z", "P"):
+        gwas_plot_data[column] = scores[column].to_numpy()[positions]
+    gwas_plot_data["CHR"] = weight_context.chromosome[weight_rows]
+    gwas_plot_data["BP"] = weight_context.base_pair[weight_rows]
+    gwas_plot_data["_weight_row"] = weight_rows
 
     gwas_plot_data["CHR"] = pd.to_numeric(gwas_plot_data["CHR"], errors="coerce")
     gwas_plot_data["BP"] = pd.to_numeric(gwas_plot_data["BP"], errors="coerce")
@@ -1955,15 +2140,9 @@ def _prepare_manhattan_for_trait(
             :, weight_context.target_gene_indices
         ]
 
-        if sp.issparse(weights_matrix):
-            max_idx = np.array(weights_matrix.argmax(axis=1)).ravel()
-            max_val = np.array(weights_matrix.max(axis=1).toarray()).ravel()
-        else:
-            max_idx = np.argmax(weights_matrix, axis=1)
-            max_val = np.max(weights_matrix, axis=1)
-
-        gene_map = np.where(max_val > 1, weight_context.target_genes[max_idx], "None")
-        gwas_plot_data["GENE"] = gene_map
+        gwas_plot_data["GENE"] = _manhattan_gene_labels(
+            weights_matrix, weight_context.target_genes
+        )
 
         if trait_pcc_df is not None:
             top_n = getattr(report_config, "top_corr_genes", 10)
@@ -2073,6 +2252,7 @@ def _render_gene_diagnostic_plots_refactored(
     report_data_dir: Path,
     is_step_complete_func,
     load_gss_func=None,
+    reserved_workers=0,
 ):
     """Render gene expression and GSS diagnostic plots with completeness check."""
     started = time.perf_counter()
@@ -2098,11 +2278,6 @@ def _render_gene_diagnostic_plots_refactored(
             trait_top_genes[trait] = genes
 
     sample_names_sorted = list(report_config.sample_h5ad_dict.keys())
-
-    # Plotters only need row IDs and coordinates, never the full trait matrix.
-    metadata_common = metadata.loc[
-        metadata["spot"].isin(common_spots), ["spot", "sample_name", "sx", "sy"]
-    ]
 
     logger.info("Checking completeness for diagnostic plots...")
 
@@ -2168,7 +2343,20 @@ def _render_gene_diagnostic_plots_refactored(
             raise ValueError("GSS data are required to render gene diagnostic plots")
         gss_adata = load_gss_func()
 
-    max_workers = min(_report_worker_count(report_config, ceiling=20), render_pairs)
+    # Only group metadata for missing plots, not on a cache hit.
+    metadata_common = metadata.loc[
+        metadata["spot"].isin(common_spots), ["spot", "sample_name", "sx", "sy"]
+    ]
+    sample_groups = _sample_row_groups(metadata_common["sample_name"])
+    gss_adata = _project_diagnostic_markers(
+        gss_adata,
+        sorted({r["gene"] for requests in requests_by_sample.values() for r in requests}),
+        len(requests_by_sample),
+        sum(len(sample_groups.get(key, ())) for key in requests_by_sample),
+    )
+    max_workers = min(
+        max(1, _report_worker_count(report_config, ceiling=20) - reserved_workers), render_pairs
+    )
     logger.info(
         f"Rendering {render_pairs:,} unique sample-gene pairs "
         f"({render_pairs * 2:,} PNGs) with {max_workers} process worker(s)..."
@@ -2193,9 +2381,10 @@ def _render_gene_diagnostic_plots_refactored(
             sample_started = time.perf_counter()
 
             h5ad_path = report_config.sample_h5ad_dict[sample_name]
-            sample_metadata = metadata_common[metadata_common["sample_name"] == sample_name]
-            if sample_metadata.empty:
+            sample_rows = sample_groups.get(sample_name)
+            if sample_rows is None or not len(sample_rows):
                 raise ValueError(f"No report metadata rows found for sample {sample_name}")
+            sample_metadata = metadata_common.iloc[sample_rows]
 
             sample_spots = sample_metadata["spot"].values
             coords = sample_metadata[["sx", "sy"]].values
@@ -2281,7 +2470,6 @@ def _render_gene_diagnostic_plots_refactored(
                 f"render enqueue={time.perf_counter() - markers_ready:.2f}s"
             )
             del exp_matrix, gss_matrix
-            gc.collect()
 
         with ThreadPoolExecutor(max_workers=max_loading_threads) as loader:
             list(loader.map(process_sample, requests_by_sample))
@@ -2787,14 +2975,9 @@ def _report_file_signature(path: Path) -> dict[str, int]:
     }
 
 
-def _umap_input_signature(config, metadata: pd.DataFrame) -> dict:
-    """Fingerprint the inputs to the coordinate/annotation/trait CSV, not just its size."""
+def _umap_layout_signature(config) -> dict:
+    """Only the inputs required to compute a layout, before trait fits exist."""
     source = Path(config.concatenated_latent_adata_path)
-    traits = list(config.trait_name_list)
-    available_traits = [trait for trait in traits if trait in metadata.columns]
-    trait_rows = pd.util.hash_pandas_object(
-        metadata[["spot", *available_traits]], index=False
-    ).to_numpy()
     return {
         "version": UMAP_PAYLOAD_VERSION,
         "source_path": str(source.resolve()),
@@ -2802,10 +2985,22 @@ def _umap_input_signature(config, metadata: pd.DataFrame) -> dict:
         "cell_embedding": getattr(config, "latent_representation_cell", "emb_cell"),
         "niche_embedding": getattr(config, "latent_representation_niche", None),
         "annotations": list(config.annotation_list),
+        "downsampling_n_spots_umap": config.downsampling_n_spots_umap,
+    }
+
+
+def _umap_input_signature(config, metadata: pd.DataFrame) -> dict:
+    """Fingerprint the inputs to the coordinate/annotation/trait CSV, not just its size."""
+    traits = list(config.trait_name_list)
+    available_traits = [trait for trait in traits if trait in metadata.columns]
+    digest = hashlib.sha256()
+    for name in ["spot", *available_traits]:
+        digest.update(pd.util.hash_pandas_object(metadata[name], index=False).to_numpy())
+    return {
+        **_umap_layout_signature(config),
         "traits": traits,
         "available_traits": available_traits,
-        "trait_values": hashlib.sha256(trait_rows.tobytes()).hexdigest(),
-        "downsampling_n_spots_umap": config.downsampling_n_spots_umap,
+        "trait_values": digest.hexdigest(),
     }
 
 

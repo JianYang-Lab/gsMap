@@ -4,16 +4,18 @@ Cell-specific weights and trait-specific SNP masks/jackknife blocks are retained
 Triton fuses the large reductions; JAX solves only the small normal equations.
 """
 
-from functools import partial
+import os
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 import torch
 import triton
 import triton.language as tl
 
+from gsMap.config.spatial_ldsc_config import ALIGNED_GPU_BATCH_SIZE
+from gsMap.spatial_ldsc.backends.ldscore import TorchLDScoreBackend
 from gsMap.spatial_ldsc.backends.moment_design import prepare_moment_design
+from gsMap.spatial_ldsc.kernels.packed_jackknife import finish_moments
 
 
 @triton.jit
@@ -106,18 +108,61 @@ def _moments(
         tl.store(OUT + out, value, mask=c < C)
 
 
-@partial(jax.jit, static_argnums=(0,))
-def finish_moments(n_blocks, partials, nbar):
-    packed = partials.sum(axis=2).transpose(0, 1, 3, 2)
-    indices = jnp.array([[0, 1, 2, 3], [1, 4, 5, 6], [2, 5, 7, 8], [3, 6, 8, 9]])
-    xx, xy = packed[..., indices], packed[..., 10:14]
-    full_x, full_y = xx.sum(axis=1), xy.sum(axis=1)
-    full = jnp.linalg.solve(full_x, full_y[..., None])[..., 0]
-    deleted = jnp.linalg.solve(full_x[:, None] - xx, (full_y[:, None] - xy)[..., None])[..., 0]
-    pseudo = n_blocks * full[:, None, :, 0] - (n_blocks - 1) * deleted[..., 0]
-    beta = pseudo.mean(axis=1)
-    se = jnp.sqrt(jnp.sum((pseudo - beta[:, None]) ** 2, axis=1) / (n_blocks * (n_blocks - 1)))
-    return jnp.stack((beta / nbar[:, None], se / nbar[:, None]), axis=1)
+@triton.jit
+def _csr_ld_scores(MARKER, PTR, GENE, WEIGHT, OUT, N, ROWS: tl.constexpr, CELLS: tl.constexpr):
+    """One owner per output row: no scatter, scratch matrix, or atomic adds."""
+    row = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    start = tl.load(PTR + row, mask=row < N, other=0)
+    stop = tl.load(PTR + row + 1, mask=row < N, other=0)
+    cell = tl.arange(0, CELLS)
+    scores = tl.full((ROWS, CELLS), 0.0, tl.float64)
+    # Adjacent SNPs tend to load the same genes. Process their original
+    # order so marker rows stay hot and no sorting or inverse map is needed.
+    width = tl.max(stop - start, axis=0)
+    for i in range(0, width, 2):
+        for lane in tl.static_range(2):
+            entry = start + (i + lane)
+            valid = entry < stop
+            gene = tl.load(GENE + entry, mask=valid, other=0)
+            weight = tl.load(WEIGHT + entry, mask=valid, other=0.0)
+            x = tl.load(
+                MARKER + gene[:, None] * CELLS + cell[None, :], mask=valid[:, None], other=0.0
+            )
+            scores += x.to(tl.float64) * weight[:, None].to(tl.float64)
+    tl.store(OUT + row[:, None] * CELLS + cell[None, :], scores, mask=row[:, None] < N)
+
+
+def _multiply_csr(matrix, marker, out):
+    rows = 4
+    _csr_ld_scores[(triton.cdiv(matrix.shape[0], rows),)](
+        marker,
+        matrix.crow_indices(),
+        matrix.col_indices(),
+        matrix.values(),
+        out,
+        matrix.shape[0],
+        rows,
+        marker.shape[1],
+        num_warps=4,
+    )
+
+
+def _use_direct_csr(sparse, backend):
+    """Restrict the measured FP64 path to V100 and short, compact CSR rows."""
+    if not isinstance(backend, TorchLDScoreBackend):
+        return False
+    if os.environ.get("GSMAP_GPU_LDSCORE_BACKEND", "auto").strip().lower() != "auto":
+        return False
+    return (
+        "v100" in torch.cuda.get_device_name(backend.device).lower()
+        and ALIGNED_GPU_BATCH_SIZE == 128
+        and sparse.indptr.dtype == sparse.indices.dtype == np.int32
+        and all(x.flags.c_contiguous for x in (sparse.indptr, sparse.indices, sparse.data))
+        and sparse.shape[0] >= 65_536
+        and max(sparse.shape) * ALIGNED_GPU_BATCH_SIZE < 2**31
+        and sparse.nnz < 2**31 - 256
+        and np.diff(sparse.indptr).max() <= 256
+    )
 
 
 class GPUMomentRegression:
@@ -126,6 +171,7 @@ class GPUMomentRegression:
     def __init__(self, sparse, prepared, n_blocks, ld_backend, trait_batch=4):
         design = prepare_moment_design(sparse, prepared, n_blocks)
         self.backend = ld_backend
+        self.direct_csr = _use_direct_csr(sparse, ld_backend)
         self.n_blocks = n_blocks
         self.trait_batch = trait_batch
         self.count = len(prepared)
@@ -140,7 +186,10 @@ class GPUMomentRegression:
             raise ValueError("Marker dimensions do not match SNP-gene matrix")
         if not np.isfinite(marker).all():
             raise ValueError("Non-finite marker scores")
-        ld, gpu_marker = self.backend.compute_torch(marker)
+        if self.direct_csr and marker.shape[1] == ALIGNED_GPU_BATCH_SIZE:
+            ld, gpu_marker = self.backend.compute_torch(marker, csr_kernel=_multiply_csr)
+        else:
+            ld, gpu_marker = self.backend.compute_torch(marker)
         p = self.design
         # This small projection must use FP32 products, even if the embedding
         # stage enabled TF32 in the same process. Restore the caller's setting.

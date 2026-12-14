@@ -80,7 +80,7 @@ Requires pre-generated SNP-gene weight matrix and LD weights.
 | `--ldsc-read-workers INTEGER RANGE` | Reader/preparation workers. Shared-LD mode uses at most four readers for NumPy/memmap markers and one for shared file handles; non-shared mode uses this for sparse-transform or marker-preparation workers.  \[default: 10; x>=1] |
 | `--ldsc-gwas-workers INTEGER RANGE` | Concurrent GWAS file preparation in shared-LD mode (bounded prefetch). Use fewer workers to reduce temporary memory; at most 16 files are in flight.  \[default: 16; 1<=x<=16] |
 | `--ldsc-compute-workers INTEGER RANGE` | Requested CPU compute threads for the automatic moment backend, capped by available cores and thread limits; regression workers in non-shared mode. Does not select the number of GPUs.  \[default: 10; x>=1] |
-| `--spots-per-chunk-quick-mode INTEGER RANGE` | Spots per spatial-LDSC compute chunk. Omit to select automatically for the execution device; an explicit value overrides both CPU and GPU defaults.  \[default: (auto: CPU=400, GPU=100); x>=1] |
+| `--spots-per-chunk-quick-mode INTEGER RANGE` | Spots per spatial-LDSC compute chunk. Omit to select automatically for the execution device; an explicit value overrides both CPU and GPU defaults.  \[default: (auto: CPU=400, GPU=100 or 128); x>=1] |
 | `--trait-name TEXT` | Name of the trait for GWAS analysis |
 | `--sumstats-file FILE` | Path to GWAS summary statistics file |
 | `--sumstats-config-file FILE` | Path to sumstats config file |
@@ -233,7 +233,7 @@ This step:
 | `--ldsc-read-workers INTEGER RANGE` | Reader/preparation workers. Shared-LD mode uses at most four readers for NumPy/memmap markers and one for shared file handles; non-shared mode uses this for sparse-transform or marker-preparation workers.  \[default: 10; x>=1] |
 | `--ldsc-gwas-workers INTEGER RANGE` | Concurrent GWAS file preparation in shared-LD mode (bounded prefetch). Use fewer workers to reduce temporary memory; at most 16 files are in flight.  \[default: 16; 1<=x<=16] |
 | `--ldsc-compute-workers INTEGER RANGE` | Requested CPU compute threads for the automatic moment backend, capped by available cores and thread limits; regression workers in non-shared mode. Does not select the number of GPUs.  \[default: 10; x>=1] |
-| `--spots-per-chunk-quick-mode INTEGER RANGE` | Spots per spatial-LDSC compute chunk. Omit to select automatically for the execution device; an explicit value overrides both CPU and GPU defaults.  \[default: (auto: CPU=400, GPU=100); x>=1] |
+| `--spots-per-chunk-quick-mode INTEGER RANGE` | Spots per spatial-LDSC compute chunk. Omit to select automatically for the execution device; an explicit value overrides both CPU and GPU defaults.  \[default: (auto: CPU=400, GPU=100 or 128); x>=1] |
 | `--trait-name TEXT` | Name of the trait for GWAS analysis |
 | `--sumstats-file FILE` | Path to GWAS summary statistics file |
 | `--sumstats-config-file FILE` | Path to sumstats config file |

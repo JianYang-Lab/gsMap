@@ -12,7 +12,7 @@ import pytest
 from scipy.sparse import csr_matrix
 from scipy.stats import rankdata
 
-from gsMap.latent2gene import rank_calculator
+from gsMap.latent2gene import memmap_io, rank_calculator
 from gsMap.latent2gene.rank_calculator import (
     RankCalculator,
     _gene_column_order,
@@ -32,7 +32,7 @@ def _write_rank_fixture(path, *, include_counts: bool = True) -> None:
         },
         index=pd.Index(["duplicate", "drop", "duplicate", "keep"], name="cell"),
     )
-    var = pd.DataFrame(index=pd.Index(["g1", "g2", "g3"], name="gene"))
+    var = pd.DataFrame({"unused": [1, 2, 3]}, index=pd.Index(["g1", "g2", "g3"], name="gene"))
     X = csr_matrix(
         np.asarray(
             [[100, 0, 0], [0, 200, 0], [0, 0, 300], [400, 0, 500]],
@@ -102,6 +102,7 @@ def test_selective_reader_matches_full_anndata_semantics(tmp_path, monkeypatch):
     assert "/layers/counts" in read_paths
     assert "/X" not in read_paths
     assert "/raw" not in read_paths
+    assert "/var" not in read_paths
     assert result.var_names == expected.var_names.tolist()
     pd.testing.assert_frame_equal(result.obs, expected.obs)
     np.testing.assert_array_equal(result.X.toarray(), expected.layers["counts"].toarray())
@@ -265,7 +266,13 @@ def test_prefetcher_propagates_loader_failure():
             next(prefetched)
 
 
-def test_rank_calculator_runs_end_to_end_with_prefetched_inputs(tmp_path):
+@pytest.mark.parametrize(
+    ("scratch", "overlap", "copy_status"),
+    [(False, True, "not needed"), (True, False, "completed"), (True, True, "scheduled")],
+)
+def test_rank_calculator_runs_end_to_end_with_prefetched_inputs(
+    tmp_path, monkeypatch, scratch, overlap, copy_status
+):
     genes = [f"g{index}" for index in range(25)]
     sample_paths = {}
     expected_counts = []
@@ -305,15 +312,26 @@ def test_rank_calculator_runs_end_to_end_with_prefetched_inputs(tmp_path):
         rank_batch_size=2,
         rank_write_interval=1,
         mkscore_write_workers=1,
-        memmap_tmp_dir=None,
+        memmap_tmp_dir=tmp_path / "scratch" if scratch else None,
     )
 
-    outputs = RankCalculator(config).calculate_ranks_and_concatenate()
+    if scratch:
+        # CI uses a single filesystem. Exercise both copy paths with real files.
+        monkeypatch.setattr(memmap_io, "_should_use_tmp_storage", lambda *args: True)
+    messages = []
+    monkeypatch.setattr(rank_calculator.logger, "info", messages.append)
+    outputs = RankCalculator(config, overlap_rank_copy=overlap).calculate_ranks_and_concatenate()
     rank_handle = outputs["rank_memmap_handle"]
     try:
         actual_ranks = np.asarray(rank_handle.memmap).copy()
     finally:
         rank_handle.close()
+
+    assert rank_calculator.MemMapDense.check_complete(config.rank_memmap_path)[0]
+    (summary,) = [m for m in messages if m.startswith("Rank output finalization:")]
+    assert f"project_copy={copy_status}" in summary
+    assert "publish_call=" in summary
+    assert "MiB/s" not in summary
 
     all_counts = np.vstack(expected_counts)
     expected_ranks = np.log(rankdata(all_counts, method="average", axis=1)).astype(np.float16)

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from gsMap.config.spatial_ldsc_config import ALIGNED_GPU_BATCH_SIZE
 from gsMap.spatial_ldsc.data.traits import PARAMETER_KEYS
 
 if TYPE_CHECKING:
@@ -73,6 +74,7 @@ class RegressionBatch:
     groups: list
     owners: Any = None
     validate_moments: bool = False
+    valid_cells: int | None = None
 
     def wait(self) -> None:
         """Finish all consumers before the caller releases producer owners."""
@@ -84,6 +86,8 @@ class RegressionBatch:
         import jax
 
         result = np.concatenate(jax.device_get(self.groups), axis=0)
+        if self.valid_cells is not None:
+            result = result[..., : self.valid_cells]
         if self.validate_moments and (not np.isfinite(result).all() or np.any(result[:, 1] <= 0)):
             raise invalid_moments_error(result)
         return result
@@ -100,6 +104,7 @@ class SharedRegressionBackend(AbstractContextManager):
         from gsMap.spatial_ldsc.kernels.jax_multitrait import prepare_mean_design
 
         self.config = config
+        self._aligned_width = 0
         self.sparse = sparse
         self.platform = jax.default_backend()
         self.ld_backend = None
@@ -162,8 +167,19 @@ class SharedRegressionBackend(AbstractContextManager):
         if self.moments is not None:
             if self.cpu_moments:
                 return RegressionBatch([self.moments.compute(marker)], validate_moments=True)
+            # Reuse the compiled shape only after an automatic full GPU batch.
+            # Each column is an independent fit. Duplicate a real column rather
+            # than creating a singular zero design; trim before validation/write.
+            cells = marker.shape[1]
+            if (
+                cells == ALIGNED_GPU_BATCH_SIZE
+                and getattr(self.config, "spots_per_chunk_quick_mode", None) is None
+            ):
+                self._aligned_width = cells
+            if 0 < cells < self._aligned_width:
+                marker = np.pad(marker, ((0, 0), (0, self._aligned_width - cells)), mode="edge")
             groups, owners = self.moments.compute(marker)
-            return RegressionBatch(groups, owners, validate_moments=True)
+            return RegressionBatch(groups, owners, validate_moments=True, valid_cells=cells)
         if self.sparse is None:
             ld = jnp.asarray(ldscore)
         elif self.ld_backend is not None:

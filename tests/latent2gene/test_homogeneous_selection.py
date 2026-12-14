@@ -1,13 +1,86 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
+from gsMap.latent2gene import connectivity
 from gsMap.latent2gene.connectivity import (
     _find_homogeneous_3d_memory_efficient,
     _find_homogeneous_spot_dual_embedding_batch_jit,
     find_spatial_neighbors_with_slices,
 )
+
+
+@pytest.mark.parametrize("per_slice", [True, False])
+def test_streamed_connectivity_keeps_full_section_pools(monkeypatch, per_slice):
+    rng = np.random.default_rng(11)
+    slices = np.array([1, 2, 4, 1, 2, 4, 1, 2, 4, 1, 2, 4])
+    config = SimpleNamespace(
+        dataset_type=connectivity.DatasetType.SPATIAL_3D,
+        homogeneous_selection_mode=connectivity.HomogeneousSelectionMode.SOFT_PRIORITY,
+        fix_cross_slice_homogenous_neighbors=per_slice,
+        homogeneous_neighbors=1,
+        total_homogeneous_neighbor_per_cell=3,
+        cell_embedding_similarity_threshold=0.0,
+        spatial_domain_similarity_threshold=0.6,
+        find_homogeneous_batch_size=4,
+    )
+    builder = connectivity.ConnectivityMatrixBuilder(config)
+    data = dict(
+        coords=rng.random((12, 2)),
+        emb_indv=rng.random((12, 5)),
+        emb_niche=rng.random((12, 4)),
+        cell_mask=np.arange(12) != 6,
+        high_quality_mask=np.arange(12) % 4 != 0,
+        slice_ids=slices,
+        k_central=3,
+        k_adjacent=2,
+        n_adjacent_slices=1,
+    )
+    monkeypatch.setattr(connectivity, "jax", SimpleNamespace(default_backend=lambda: "cpu"))
+    expected = builder._build_spatial_connectivity(**data)
+    # Force 3 query rows per block, a short tail and coalesced adjacent slots.
+    monkeypatch.setattr(connectivity, "_CANDIDATE_BYTES", 3 * 7 * 4)
+    monkeypatch.setattr(connectivity, "jax", SimpleNamespace(default_backend=lambda: "gpu"))
+    actual = builder._build_spatial_connectivity(**data)
+    for ref, result in zip(expected, actual, strict=True):
+        np.testing.assert_array_equal(result, ref)
+
+
+@pytest.mark.parametrize("selection", ["ordinal", "physical_window"])
+def test_parallel_section_queries_preserve_ties_sparse_neighbors_and_short_tail(
+    monkeypatch, selection
+):
+    rng = np.random.default_rng(1047)
+    count = 2053
+    slices = rng.choice([0, 1, 2, 6, 7], count)
+    # Intentionally tied physical coordinates and interleaved section rows.
+    coords = np.column_stack((rng.integers(0, 8, (count, 2)), slices))
+    high_quality = rng.random(count) > 0.7
+    data = dict(
+        coords=coords,
+        slice_ids=slices,
+        high_quality_cell_mask=high_quality,
+        k_central=65,
+        k_adjacent=50,
+        n_adjacent_slices=2,
+        cross_slice_selection_mode=selection,
+        cross_slice_max_distance=1.5,
+    )
+    cell, niche = [rng.normal(size=(count, 13)).astype(np.float16) for _ in range(2)]
+
+    def run(workers):
+        monkeypatch.setattr(connectivity, "available_cpu_count", lambda: workers)
+        neighbors, _ = find_spatial_neighbors_with_slices(**data)
+        scores = _find_homogeneous_3d_memory_efficient(
+            niche, cell, neighbors, niche, cell, 7, 65, 50, 2, 0.0, 0.6, False, 100
+        )
+        return neighbors, *scores
+
+    for ref, actual in zip(run(1), run(4), strict=True):
+        np.testing.assert_array_equal(actual, ref)
 
 
 def _selection_fixture() -> tuple[np.ndarray, ...]:
@@ -169,3 +242,27 @@ def test_constrained_3d_selection_applies_eligibility_in_each_slice() -> None:
     np.testing.assert_array_equal(indices, [[1, 3, -1]])
     np.testing.assert_array_equal(weights, [[0.5, 0.75, 0.0]])
     np.testing.assert_array_equal(niches, [[0.0, 0.0, 0.0]])
+
+
+@pytest.mark.parametrize("batch_size", [2, 8])
+def test_tied_scores_keep_candidate_order_and_trim_tail(batch_size):
+    embeddings = _normalized_vectors([1.0] * 3, np.float16)
+    neighbors = np.array([[2, 0, 1], [-1, 2, -1], [1, 0, 2]], dtype=np.int32)
+    indices, weights, niches = _find_homogeneous_3d_memory_efficient(
+        embeddings,
+        embeddings,
+        neighbors,
+        embeddings,
+        embeddings,
+        num_homogeneous_per_slice=2,
+        k_central=3,
+        k_adjacent=0,
+        n_adjacent_slices=0,
+        cell_embedding_similarity_threshold=0.0,
+        spatial_domain_similarity_threshold=0.6,
+        hard_niche_filter=False,
+        find_homogeneous_batch_size=batch_size,
+    )
+    np.testing.assert_array_equal(indices, [[2, 0], [2, -1], [1, 0]])
+    np.testing.assert_array_equal(weights, [[1, 1], [1, 0], [1, 1]])
+    np.testing.assert_array_equal(niches, weights)

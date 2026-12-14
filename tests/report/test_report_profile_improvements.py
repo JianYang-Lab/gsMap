@@ -16,6 +16,94 @@ from gsMap.report.report_data import _read_report_csv, _render_single_sample_gen
 from gsMap.report.table_io import read_metadata_companion, write_metadata
 
 
+def test_sorted_intersection_and_stratified_sampling_match_original_order():
+    source = pd.Index(["z", "a", "a", "b", "c", "d", "e", "f", "g"])
+    results = pd.Index(["a", "d", "f", "z", "b", "d", "c", "X"])
+    spots = rd._common_spot_ids(source, results)
+    np.testing.assert_array_equal(spots, np.intersect1d(source, results))
+    labels = pd.Series(
+        pd.Categorical(list("baabcb"), categories=["b", "unused", "c", "a"]), index=spots
+    )
+    rng = np.random.RandomState(42)
+    expected = []
+    for name, count in labels.value_counts().items():
+        rows = spots[labels == name]
+        expected.extend(rng.choice(rows, int(np.ceil(3 * count / len(spots))), replace=False))
+    expected = rng.choice(expected, 3, replace=False)
+    np.testing.assert_array_equal(rd._stratified_subsample(spots, labels, 3), expected)
+
+
+@pytest.mark.parametrize("order", [[0, 1, 2, 3, 4, 5], [3, 4, 0, 2, 1, 5], [4, 0, 1, 3]])
+def test_index_alignment_preserves_pcc_and_export_order(tmp_path, order):
+    source = pd.Index(["z", "a", "01", "2", "NA", "10"])
+    coords = pd.DataFrame({"sx": np.arange(6), "sample_name": ["S"] * 6}, index=source)
+    results = pd.DataFrame(
+        {
+            "sample_name": pd.Categorical(["A", "B"] * 3, categories=["B", "A"]),
+            "IQ": np.arange(6) + 0.5,
+            "AF": np.arange(6) + 1.5,
+            "cell": pd.Categorical(["a", "b"] * 3),
+        },
+        index=source.copy(),
+    ).iloc[order]
+    expected = np.intersect1d(source, results.index)
+    common, subset = rd._pcc_spots(source, results, 3)
+    np.testing.assert_array_equal(common, expected)
+    np.testing.assert_array_equal(
+        subset, rd._stratified_subsample(expected, results.loc[expected, "sample_name"], 3)
+    )
+    frame = rd._save_metadata(results, coords, tmp_path)
+    ref = pd.concat([coords.loc[results.index], results[["AF", "IQ", "cell"]]], axis=1)
+    pd.testing.assert_frame_equal(frame, ref.rename_axis("spot").reset_index())
+    assert source.name is None
+
+
+def test_metadata_rejects_duplicates_in_either_index(tmp_path):
+    coords = pd.DataFrame({"sx": [1, 2]}, index=["a", "b"])
+    results = pd.DataFrame({"IQ": [2, 3]}, index=["b", "a"])
+    with pytest.raises(ValueError, match="Duplicate spot IDs"):
+        rd._save_metadata(results.iloc[[0, 0]], coords, tmp_path)
+    with pytest.raises(ValueError, match="Duplicate spot IDs"):
+        rd._save_metadata(results, coords.iloc[[0, 0]], tmp_path)
+
+
+def test_marker_medians_match_pandas_for_shuffled_categories_and_missing_scores():
+    values = np.array(
+        [
+            [0, 0, 65504, 1, np.nan],
+            [0, 0, 65504, 1, 5],
+            [0, 4, 2, 1, 7],
+            [-2, 4, 2, 1, 9],
+            [0, 2, 2, 1, 3],
+            [0, -2, 0, 1, 1],
+        ],
+        dtype=np.float16,
+    )
+    genes = list("ABCDE")
+    spots = np.array(list("abcdef"))
+    labels = pd.Series(
+        pd.Categorical(["b"] * 4 + ["a"] * 2, categories=["b", "unused", "a"]), index=spots
+    ).iloc[::-1]
+    reference = (
+        pd.DataFrame(values, index=spots, columns=genes).groupby(labels, observed=True).median()
+    )
+    actual = rd._calculate_gene_annotation_stats(values, spots, genes, labels)
+    np.testing.assert_array_equal(actual["Annotation"], reference.idxmax())
+    np.testing.assert_array_equal(actual["Median_GSS"], reference.max())
+
+
+def test_manhattan_sparse_labels_handle_ties_duplicates_empty_and_threshold():
+    matrix = sparse.csr_matrix(
+        ([3.0, 1.5, 1.5, -2, 1, 2], [2, 0, 0, 1, 0, 2], [0, 3, 3, 4, 5, 6]),
+        shape=(5, 3),
+    )
+    genes = np.array(["first", "second", "third"])
+    expected = ["first", "None", "None", "None", "third"]
+    for source in (matrix, matrix.toarray()):
+        np.testing.assert_array_equal(rd._manhattan_gene_labels(source, genes), expected)
+    assert not matrix.has_canonical_format
+
+
 @pytest.mark.parametrize("recorded_limit", [10, 50, None, "corrupt", []])
 def test_manhattan_cache_tracks_top_gene_limit(tmp_path, monkeypatch, recorded_limit):
     import json
@@ -156,6 +244,95 @@ def test_cached_geometry_preserves_png_pixels(tmp_path):
     )
 
 
+@pytest.mark.parametrize("missing", [True, False])
+def test_batched_plots_match_individual_plots_across_color_scales(tmp_path, missing):
+    import matplotlib.pyplot as plt
+
+    rng = np.random.default_rng(42)
+    coords = rng.normal(size=(250, 2))
+    values = (rng.random((len(coords), 3)) * [100, 0, 0.03]).astype(np.float32)
+    # A float32 division rounds this quotient up to 7/256. Axes.scatter
+    # divides float64 colors instead, selecting the previous LUT entry.
+    values[-5:, 2] = 3.1
+    values[:20, 2] = np.float32(7 * float(np.float32(3.1)) / 256)
+    if missing:
+        values[:50, 0] = np.nan
+    shared = dict(coords=coords, geometry={}, plot_origin="lower", fig_width=4, dpi=80)
+    requests = [
+        dict(
+            gene=name,
+            sample_name="s",
+            exp_output_path=tmp_path / f"exp_{name}.png",
+            gss_output_path=tmp_path / f"gss_{name}.png",
+        )
+        for name in ("a", "longer_gene_name", "c")
+    ]
+    previous = plt.get_fignums()
+    rd._render_sample_gene_batch_task(
+        dict(**shared, requests=requests, expression=values, markers=values[:, ::-1])
+    )
+    assert plt.get_fignums() == previous
+    for i, request in enumerate(requests):
+        for kind, column in (("exp", i), ("gss", -1 - i)):
+            path = tmp_path / "single.png"
+            _render_single_sample_gene_plot_task(
+                dict(
+                    **shared, **request, values=values[:, column], plot_type=kind, output_path=path
+                )
+            )
+            with Image.open(path) as single, Image.open(request[f"{kind}_output_path"]) as batched:
+                np.testing.assert_array_equal(np.asarray(single), np.asarray(batched))
+
+
+@pytest.mark.parametrize(
+    ("origin", "force_mismatch"), [("upper", False), ("lower", False), ("upper", True)]
+)
+def test_dense_marker_cache_preserves_diagnostic_pixels(
+    tmp_path, monkeypatch, origin, force_mismatch
+):
+    from gsMap.report import agg_markers
+
+    rng = np.random.default_rng(793)
+    coords = rng.random((20_003, 2))
+    coords[:5] = [[0, 0], [1, 1], [1, 0], [0.5, 0.5], [0.5, 0.5]]
+    values = rng.random((len(coords), 4), dtype=np.float32)
+    values *= np.array([0, 1, 0.003, 1000])
+    calls = []
+    original = agg_markers._paint
+
+    def paint(frame, *args):
+        calls.append(1)
+        original(frame, *args)
+        if force_mismatch:
+            frame[0, 0, 0] ^= 1
+
+    monkeypatch.setattr(agg_markers, "_paint", paint)
+    shared = dict(coords=coords, geometry={}, plot_origin=origin, fig_width=4, dpi=80)
+    requests = [
+        dict(
+            gene=name,
+            sample_name="sample",
+            exp_output_path=tmp_path / f"exp-{i}.png",
+            gss_output_path=tmp_path / f"gss-{i}.png",
+        )
+        for i, name in enumerate(["zero", "ordinary", "long name", "scale"])
+    ]
+    rd._render_sample_gene_batch_task(
+        dict(**shared, requests=requests, expression=values, markers=values[:, ::-1])
+    )
+    assert len(calls) == 1 if force_mismatch else len(calls) > 1
+    for i, request in enumerate(requests):
+        for kind, column in (("exp", i), ("gss", -1 - i)):
+            path = tmp_path / "single.png"
+            _render_single_sample_gene_plot_task(
+                dict(
+                    **shared, **request, values=values[:, column], plot_type=kind, output_path=path
+                )
+            )
+            with Image.open(path) as single, Image.open(request[f"{kind}_output_path"]) as batched:
+                np.testing.assert_array_equal(np.asarray(single), np.asarray(batched))
+
+
 def test_dense_count_probe_checks_past_first_row(tmp_path):
     a = ad.AnnData(
         X=np.array([[0, 0], [1.2, 2.3]], dtype=np.float32),
@@ -204,7 +381,9 @@ def test_manhattan_duplicate_snps_keep_first_in_weight_order(tmp_path):
 
 def test_gene_batch_preserves_order_and_render_settings(monkeypatch):
     received = []
-    monkeypatch.setattr(rd, "_render_single_sample_gene_pair_task", received.append)
+    monkeypatch.setattr(
+        "gsMap.report.diagnostic_plots._render_single_sample_gene_pair_task", received.append
+    )
     task = dict(
         requests=[{"gene": "a"}, {"gene": "b"}],
         coords=np.ones((3, 2)),

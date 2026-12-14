@@ -3,7 +3,6 @@ Marker score calculation using homogeneous neighbors
 Implements weighted geometric mean calculation in log space with JAX acceleration
 """
 
-import gc
 import json
 import logging
 import time
@@ -38,10 +37,14 @@ from rich.table import Table
 
 from gsMap.config import DatasetType, MarkerScoreCrossSliceStrategy
 from gsMap.logging_config import is_interactive_output
-from gsMap.utils.matrix_io import MatrixRowReader
+from gsMap.utils.matrix_io import MatrixRowReader, plan_row_read_tasks
 
 from .connectivity import ConnectivityMatrixBuilder
-from .marker_layout import MARKER_SCORE_LAYOUT_VERSION, SequentialMarkerRowWriter
+from .marker_layout import (
+    MARKER_SCORE_LAYOUT_VERSION,
+    SequentialMarkerRowWriter,
+    marker_publish_hook,
+)
 from .memmap_io import (
     MemMapDense,
     ParallelMarkerScoreWriter,
@@ -64,8 +67,12 @@ _MARKER_BATCH_SIZE_CHOICES = (10, 25, 50, 100, 200)
 _MAX_CELL_TYPE_RANK_CACHE_BYTES = 2 * 1024**3
 _CELL_TYPE_CACHE_READ_CHUNK_ROWS = 500
 _RANK_WINDOW_UPDATE_BUCKET_ROWS = 4096
+_MAX_SINGLE_WINDOW_PADDING_BYTES = 32 * _MIB
 _TARGET_CACHED_BATCH_BYTES = 128 * _MIB
 _TARGET_A100_CACHED_BATCH_BYTES = 512 * _MIB
+_TARGET_V100_HIERARCHICAL_BYTES = 320 * _MIB
+# Float32 log ranks at or above 8 are integral multiples of 2**-20.
+_LOG_RANK_SCALE = 1 << 20
 
 
 logger = logging.getLogger(__name__)
@@ -76,6 +83,8 @@ def _automatic_cached_marker_batch_size(
     rank_dtype: np.dtype,
     neighbors_per_cell: int,
     device_kind: str,
+    *,
+    hierarchical: bool = False,
 ) -> int:
     """Select a fixed-shape cached batch from measured device throughput."""
     if genes < 1 or neighbors_per_cell < 1:
@@ -87,8 +96,29 @@ def _automatic_cached_marker_batch_size(
     )
     bytes_per_cell = genes * np.dtype(rank_dtype).itemsize * neighbors_per_cell
     unconstrained = target_bytes // max(1, int(bytes_per_cell))
+    # On V100, wide 3D gathers benefit from amortizing launches over 25
+    # focal cells. Do not increase the batch for narrow panels or other GPUs.
+    if hierarchical and "v100" in device_kind.casefold():
+        unconstrained = max(
+            unconstrained, min(25, _TARGET_V100_HIERARCHICAL_BYTES // bytes_per_cell)
+        )
     eligible = [size for size in _MARKER_BATCH_SIZE_CHOICES if size <= unconstrained]
     return eligible[-1] if eligible else _MARKER_BATCH_SIZE_CHOICES[0]
+
+
+def _marker_write_plan(
+    output: MemMapDense, batch_rows: int, workers: int, queue_size: int
+) -> tuple[int, int]:
+    """Combine small sequential Lustre writes within the original batch budget."""
+    if getattr(output, "filesystem_type", None) != "lustre" or output.using_tmp:
+        return 1, queue_size
+    batch_bytes = batch_rows * output.shape[1] * np.dtype(output.dtype).itemsize
+    # Reserve space for the input blocks and the contiguous copy being built.
+    budget = queue_size + workers
+    group = min(4, 4 * _MIB // max(batch_bytes, 1), budget // (workers + 3))
+    if group < 2:
+        return 1, queue_size
+    return group, budget // group - workers - 2
 
 
 def normalize_float16_rows(embedding: np.ndarray, source: np.ndarray) -> np.ndarray:
@@ -126,6 +156,40 @@ def assign_rows_without_overflow(stored: np.ndarray, rows, values: np.ndarray) -
         stored = stored.astype(np.result_type(stored.dtype, values.dtype))
     stored[rows] = values
     return stored
+
+
+def _masked_row_medians(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Median per row; only copy one block, and never sort AnnData's own arrays."""
+    # Sort in at least float32: np.nanmedian's masked float16 path is slow
+    # and allocates several matrices. NaNs (also in a valid niche) sort last.
+    work = values.astype(np.result_type(values.dtype, np.float32), order="C", copy=True)
+    work[~valid] = np.nan
+    counts = work.shape[1] - np.isnan(work).sum(axis=1)
+    work.sort(axis=1)
+    rows = np.arange(len(work))
+    # With no valid neighbors both entries are NaN. For an odd count the
+    # indices coincide; for an even count average the two central values.
+    return ((work[rows, (counts - 1) // 2] + work[rows, counts // 2]) * 0.5).astype(values.dtype)
+
+
+def _neighbor_statistics(
+    cell_sims: np.ndarray, niche_sims: np.ndarray | None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Summarize positive-weight neighbors with bounded temporary memory."""
+    n, k = cell_sims.shape
+    counts = np.zeros(n, dtype=np.int64)
+    cells = np.full(n, np.nan, dtype=cell_sims.dtype)
+    niches = None if niche_sims is None else np.full(n, np.nan, dtype=niche_sims.dtype)
+    if k:
+        block_rows = max(1, (1 << 20) // k)
+        for start in range(0, n, block_rows):
+            block = slice(start, start + block_rows)
+            valid = cell_sims[block] > 0
+            counts[block] = valid.sum(axis=1)
+            cells[block] = _masked_row_medians(cell_sims[block], valid)
+            if niches is not None:
+                niches[block] = _masked_row_medians(niche_sims[block], valid)
+    return counts, cells, niches
 
 
 @dataclass
@@ -237,6 +301,7 @@ def compute_marker_scores_3d_hierarchical_pool_jax(
     global_log_gmean: jnp.ndarray,  # G-dimensional vector
     global_expr_frac: jnp.ndarray,  # G-dimensional vector
     no_expression_fraction: bool = False,  # Skip expression fraction filtering if True
+    neighbor_minima: jnp.ndarray | None = None,
 ) -> jnp.ndarray:
     """
     JAX-accelerated marker score computation with hierarchical pooling for 3D spatial data.
@@ -250,6 +315,7 @@ def compute_marker_scores_3d_hierarchical_pool_jax(
         num_homogeneous_per_slice: Number of homogeneous neighbors per slice
         global_log_gmean: Global log geometric mean
         global_expr_frac: Global expression fraction
+        neighbor_minima: Optional row minima gathered in the same order as log_ranks.
 
     Returns:
         (batch_size, n_genes) marker scores using average cross slices
@@ -269,15 +335,16 @@ def compute_marker_scores_3d_hierarchical_pool_jax(
     # Result: (batch_size, n_slices, n_genes)
     weighted_log_mean = jnp.einsum("bsn,bsng->bsg", weights_normalized, log_ranks_4d)
 
-    # Calculate marker score for each slice
-    marker_score_per_slice = jnp.exp(weighted_log_mean - global_log_gmean[None, None, :])
-    marker_score_per_slice = jnp.where(marker_score_per_slice < 1.0, 0.0, marker_score_per_slice)
-
     # Apply expression fraction filter for each slice (only if not disabled)
+    expr_frac = None
     if not no_expression_fraction:
         # Compute expression fraction for each slice
         # Treat min log rank as non-expressed
-        min_log_rank = log_ranks_4d.min(axis=-1, keepdims=True)
+        min_log_rank = (
+            log_ranks_4d.min(axis=-1, keepdims=True)
+            if neighbor_minima is None
+            else neighbor_minima.reshape(batch_size, n_slices, num_homogeneous_per_slice, 1)
+        )
         is_expressed = log_ranks_4d != min_log_rank
 
         # Create mask for valid neighbors within each slice (where weights > 0)
@@ -296,31 +363,39 @@ def compute_marker_scores_3d_hierarchical_pool_jax(
             0.0,
         )
 
+    return _pool_slice_means(
+        weighted_log_mean, weights_sum, expr_frac, global_log_gmean, global_expr_frac
+    )
+
+
+def _pool_slice_means(
+    weighted_log_mean, weights_sum, expr_frac, global_log_gmean, global_expr_frac
+):
+    """Filter and pool valid slices identically for both gather implementations."""
+    marker_score_per_slice = jnp.exp(weighted_log_mean - global_log_gmean[None, None, :])
+    marker_score_per_slice = jnp.where(marker_score_per_slice < 1.0, 0.0, marker_score_per_slice)
+    if expr_frac is not None:
         frac_mask = expr_frac > global_expr_frac[None, None, :]
         marker_score_per_slice = jnp.where(frac_mask, marker_score_per_slice, 0.0)
 
     marker_score_per_slice = jnp.exp(marker_score_per_slice**1.5) - 1.0
+    return _average_slice_scores(marker_score_per_slice, weights_sum)
 
-    # Calculate median across slices instead of max pooling to reduce noise
-    # Result: (batch_size, n_genes)
 
-    # Get the invalid slice mask before calculating median.
-    # These slices are invalid could be:
-    # 1. no neighbors from this slice for the outermost slices
-    # 2. the adjacent slices that do not have enough high quality cells which has been filtered out
+def _average_slice_scores(marker_score_per_slice, weights_sum):
+    """Pool scores after the nonlinear transform, not the raw ranks."""
+
+    # Average only slices with positive total weight. Boundary slices and
+    # slots with no qualifying neighbors must not dilute the mean.
     invalid_slice_mask = (weights_sum == 0).squeeze(-1)  # Shape: (batch_size, n_slices)
 
-    # Set invalid slice scores to NaN, then calculate the median
-    # NaN values will be ignored by jnp.nanmedian
     marker_score_per_slice = jnp.where(
         invalid_slice_mask[:, :, None],  # Broadcast to (batch_size, n_slices, n_genes)
         jnp.nan,
         marker_score_per_slice,
     )
 
-    # Calculate median across slices (axis=1), ignoring NaN values
     marker_score = jnp.nanmean(marker_score_per_slice, axis=1)
-    # marker_score = jnp.nanmedian(marker_score_per_slice, axis=1)
 
     # Handle cases where all slices are invalid (all NaN) - set to 0
     marker_score = jnp.where(jnp.isnan(marker_score), 0.0, marker_score)
@@ -356,7 +431,70 @@ def compute_marker_scores_from_cache_jax(
     )
 
 
-@partial(jit, static_argnums=(3, 4, 5, 8))
+def _stream_slice_stats(cache, indices, weights, minima, shape):
+    """Fuse CPU gathers and reductions instead of expanding B × slices × K × genes."""
+    indices = indices.reshape(shape)
+    weights = weights.reshape(shape)
+    sums = weights.sum(axis=2, keepdims=True)
+    normalized = weights / jnp.where(sums > 0, sums, 1.0)
+    valid = weights > 0
+    result_shape = (*shape[:2], cache.shape[1])
+
+    def accumulate(j, state):
+        total, count = state
+        rows = indices[:, :, j]
+        ranks = cache[rows]
+        total += normalized[:, :, j, None].astype(jnp.float32) * ranks.astype(jnp.float32)
+        count += valid[:, :, j, None] & (ranks != minima[rows, None])
+        return total, count
+
+    initial = (jnp.zeros(result_shape, jnp.float32), jnp.zeros(result_shape, jnp.int32))
+    total, count = jax.lax.fori_loop(0, shape[2], accumulate, initial, unroll=True)
+    n = valid.sum(axis=2, keepdims=True)
+    frac = jnp.where(n > 0, count.astype(jnp.float16) / n, 0.0)
+    # Match the half-precision dot's output rounding before exponentiation.
+    return total.astype(jnp.float16), sums, frac
+
+
+@jit
+def _score_table_values(delta):
+    ratio = jnp.where(delta >= 0, jnp.exp(delta), 0.0)
+    return jnp.exp(ratio**1.5) - 1.0
+
+
+def _cpu_score_table(global_mean):
+    """Tabulate only an exact grid, never quantize a log-rank difference.
+
+    A positive difference requires both operands >= 8 for these panels. The
+    rounded float16 slice mean and float32 global mean therefore both lie on
+    the 2**-20 grid. Negative differences are filtered, and at delta >= 3
+    the nested exponential overflows float32. Preserve that infinity until
+    pooling. The table costs 12 MiB regardless of the number of cells.
+    """
+    mean = np.asarray(global_mean)
+    if mean.dtype != np.float32 or not np.isfinite(mean).all() or not (mean >= 8).all():
+        return None
+    delta = jnp.arange(-1, 3 * _LOG_RANK_SCALE + 1, dtype=jnp.float32) / _LOG_RANK_SCALE
+    return _score_table_values(delta)
+
+
+@partial(jit, static_argnums=(4,))
+def _slice_score_offsets(cache, indices, weights, minima, shape, global_mean, global_frac):
+    means, sums, frac = _stream_slice_stats(cache, indices, weights, minima, shape)
+    # Index zero is the filtered score; delta == 0 is a real, positive score.
+    offsets = (means - global_mean) * _LOG_RANK_SCALE + 1
+    return jnp.where(frac > global_frac, offsets, 0.0), sums
+
+
+@jit
+def _pool_table_scores(offsets, sums, table):
+    # Separate JITs keep the random lookup out of the vectorized rank reduction.
+    scores = jnp.take(table, offsets.astype(jnp.int32), mode="clip")
+    scores = jnp.where(jnp.isnan(offsets), jnp.nan, scores)
+    return _average_slice_scores(scores, sums)
+
+
+@partial(jit, static_argnums=(3, 4, 5, 8, 10))
 def compute_marker_scores_3d_from_cache_jax(
     rank_cache: jnp.ndarray,
     local_neighbor_indices: jnp.ndarray,
@@ -367,8 +505,25 @@ def compute_marker_scores_3d_from_cache_jax(
     global_log_gmean: jnp.ndarray,
     global_expr_frac: jnp.ndarray,
     no_expression_fraction: bool = False,
+    rank_minima: jnp.ndarray | None = None,
+    stream_neighbors: bool = False,
 ) -> jnp.ndarray:
     """Gather cached rows and calculate hierarchical 3D scores in one JIT."""
+    if (
+        stream_neighbors
+        and rank_minima is not None
+        and not no_expression_fraction
+        and rank_cache.dtype == weights.dtype == jnp.float16
+        and num_homogeneous_per_slice <= 32
+    ):
+        means, sums, frac = _stream_slice_stats(
+            rank_cache,
+            local_neighbor_indices,
+            weights,
+            rank_minima,
+            (batch_size, n_slices, num_homogeneous_per_slice),
+        )
+        return _pool_slice_means(means, sums, frac, global_log_gmean, global_expr_frac)
     log_ranks = rank_cache[local_neighbor_indices.reshape(-1)]
     return compute_marker_scores_3d_hierarchical_pool_jax(
         log_ranks,
@@ -379,6 +534,7 @@ def compute_marker_scores_3d_from_cache_jax(
         global_log_gmean,
         global_expr_frac,
         no_expression_fraction,
+        None if rank_minima is None else rank_minima[local_neighbor_indices],
     )
 
 
@@ -716,7 +872,9 @@ class MarkerScoreCalculator:
             self.cross_slice_strategy = self.config.cross_slice_marker_score_strategy
             self.n_slices = 1 + 2 * self.config.n_adjacent_slices
 
-        neighbors_per_cell = self.n_slices * self.num_homogeneous_per_slice
+        # Global pooling uses one flat reduction, but its gather still includes
+        # the neighbor budget of every eligible section, not just the focal one.
+        neighbors_per_cell = self.config.total_homogeneous_neighbor_per_cell
         device = jax.devices()[0]
         self.marker_batch_size = self.config.mkscore_batch_size or (
             _automatic_cached_marker_batch_size(
@@ -724,6 +882,10 @@ class MarkerScoreCalculator:
                 rank_memmap.dtype,
                 neighbors_per_cell,
                 getattr(device, "device_kind", ""),
+                hierarchical=(
+                    self.cross_slice_strategy == MarkerScoreCrossSliceStrategy.HIERARCHICAL_POOL
+                    and self.config.mkscore_compute_workers <= 4
+                ),
             )
         )
         self.rank_read_workers = self.config.rank_read_workers
@@ -733,6 +895,7 @@ class MarkerScoreCalculator:
             self.compute_workers * self.config.compute_input_queue_size,
         )
         self.rank_values = rank_memmap.memmap
+        self._rank_on_scratch = getattr(rank_memmap, "using_tmp", False)
         self.rank_shape = rank_memmap.shape
         self.rank_dtype = np.dtype(rank_memmap.dtype)
         set_memmap_advice(self.rank_values, "random")
@@ -740,15 +903,22 @@ class MarkerScoreCalculator:
         self.global_expr_frac = jax.device_put(global_expr_frac)
         self.global_log_gmean.block_until_ready()
         self.global_expr_frac.block_until_ready()
+        self._score_table = None
         self.no_expression_fraction = self.config.no_expression_fraction
         self.cell_type_rank_cache_limit_bytes = _MAX_CELL_TYPE_RANK_CACHE_BYTES
         self.rank_window_prefetch = getattr(device, "platform", "cpu") != "cpu"
-        self.rank_window_adjacent_retention = self.rank_window_prefetch
+        self.rank_window_adjacent_retention = True
 
+        self._write_group, write_queue_size = _marker_write_plan(
+            output_memmap,
+            self.marker_batch_size,
+            self.config.mkscore_write_workers,
+            self.config.writer_queue_size,
+        )
         self.writer = ParallelMarkerScoreWriter(
             output_memmap,
             num_workers=self.config.mkscore_write_workers,
-            queue_size=self.config.writer_queue_size,
+            queue_size=write_queue_size,
         )
         cache_gib = self.cell_type_rank_cache_limit_bytes / 1024**3
         logger.info(
@@ -756,7 +926,7 @@ class MarkerScoreCalculator:
             f"rank readers={self.rank_read_workers}, compute={self.compute_workers}, "
             f"writers={self.config.mkscore_write_workers}, "
             f"pending={self.compute_pending_limit}, "
-            f"writer queue={self.config.writer_queue_size}, advice=random, "
+            f"writer queue={write_queue_size}, batches/write={self._write_group}, advice=random, "
             f"cap={cache_gib:.1f} GiB, "
             f"multi-window prefetch={self.rank_window_prefetch}, "
             f"retention={self.rank_window_adjacent_retention}"
@@ -771,11 +941,10 @@ class MarkerScoreCalculator:
     ) -> None:
         """Process every cell type through one bounded rank-cache engine.
 
-        A fitting type becomes one right-sized cache window. A larger type is
-        split into capacity-maximal windows; GPU execution then retains rows
-        shared by adjacent windows and prefetches the next host slab. CPU uses
-        independent sequential windows because real-data prefetch improved its
-        throughput by only about one percent.
+        A fitting type uses one shape-bucketed cache window. A larger type is
+        split into capacity-maximal windows. Both devices retain shared rows.
+        GPUs prefetch the next slab; CPUs refill vacated slots in one host
+        buffer after all consumers of the previous window have finished.
         """
         n_focal_cells = neighbor_indices.shape[0]
         if isinstance(output_rows, slice):
@@ -805,6 +974,12 @@ class MarkerScoreCalculator:
         planning_seconds = time.perf_counter() - planning_started
         multi_window = len(windows) > 1
         cache_rows = max_cache_rows if multi_window else windows[0].unique_rows
+        if not multi_window:
+            # The rank cache shape is part of the JIT key. Reuse compiled
+            # kernels across annotations without reading any extra rank rows.
+            # Bound padding even for very wide panels, and honor the hard cap.
+            bucket = max(1, min(1024, _MAX_SINGLE_WINDOW_PADDING_BYTES // row_bytes))
+            cache_rows = min(max_cache_rows, (cache_rows + bucket - 1) // bucket * bucket)
         retain_adjacent = self.rank_window_adjacent_retention and multi_window
         prefetch = self.rank_window_prefetch and multi_window
         rank_index = (
@@ -813,6 +988,11 @@ class MarkerScoreCalculator:
         total_batches = sum(
             (window.end - window.start + self.marker_batch_size - 1) // self.marker_batch_size
             for window in windows
+        )
+        write_group = getattr(self, "_write_group", 1) if isinstance(output_rows, slice) else 1
+        rows_per_write = self.marker_batch_size * write_group
+        total_writes = sum(
+            (w.end - w.start + rows_per_write - 1) // rows_per_write for w in windows
         )
         window_suffix = "s" if multi_window else ""
         cache_gib = cache_rows * row_bytes / 1024**3
@@ -826,7 +1006,18 @@ class MarkerScoreCalculator:
         self.writer.reset_for_cell_type(cell_type)
 
         device_cache = None
-        if multi_window:
+        cpu_slots = None
+        if retain_adjacent and not prefetch and jax.default_backend() == "cpu":
+            # XLA can borrow a 64-byte aligned array. Keep a single cache and
+            # use a small, private staging block only for noncontiguous slots.
+            storage = np.zeros(cache_rows * row_bytes + 63, dtype=np.uint8)
+            offset = -storage.ctypes.data % 64
+            cpu_slots = (
+                storage[offset : offset + cache_rows * row_bytes]
+                .view(self.rank_dtype)
+                .reshape(cache_rows, -1)
+            )
+        elif multi_window:
             device_cache = jnp.zeros(
                 (cache_rows, self.rank_shape[1]),
                 dtype=self.rank_dtype,
@@ -835,6 +1026,8 @@ class MarkerScoreCalculator:
         batch_size = self.marker_batch_size
         read_workers = self.rank_read_workers
         read_memmap = self.rank_values
+        on_scratch = getattr(self, "_rank_on_scratch", False)
+        rank_read_options = {"max_overread": 1} if on_scratch else {}
         next_batch_id = 0
         total_unique_rows = 0
         total_new_rows = 0
@@ -866,8 +1059,10 @@ class MarkerScoreCalculator:
                 )
 
             new_rows = int(mapping.rows_to_read.size)
-            bucket_rows = new_rows
-            if multi_window and new_rows:
+            bucket_rows = new_rows if multi_window else cache_rows
+            if cpu_slots is not None:
+                bucket_rows = cache_rows
+            elif multi_window and new_rows:
                 bucket_rows = min(
                     cache_rows,
                     (
@@ -876,45 +1071,51 @@ class MarkerScoreCalculator:
                         * _RANK_WINDOW_UPDATE_BUCKET_ROWS
                     ),
                 )
-            host_ranks = (
-                np.empty(
-                    (bucket_rows, self.rank_shape[1]),
-                    dtype=self.rank_dtype,
-                )
-                if bucket_rows
-                else None
+            host_ranks = cpu_slots
+            if host_ranks is None and bucket_rows:
+                host_ranks = np.empty((bucket_rows, self.rank_shape[1]), dtype=self.rank_dtype)
+            read_started = time.perf_counter()
+            chunks = plan_row_read_tasks(
+                mapping.rows_to_read,
+                row_bytes,
+                batch_rows=_CELL_TYPE_CACHE_READ_CHUNK_ROWS,
+                balance=not on_scratch and rank_reader.fd is not None and read_workers > 1,
             )
-            chunks = [
-                (
-                    start,
-                    min(
-                        start + _CELL_TYPE_CACHE_READ_CHUNK_ROWS,
-                        new_rows,
-                    ),
-                )
-                for start in range(0, new_rows, _CELL_TYPE_CACHE_READ_CHUNK_ROWS)
-            ]
 
             def read_chunk(chunk: tuple[int, int]) -> int:
                 if host_ranks is None:
                     raise RuntimeError("Missing host rank-window buffer")
                 start, end = chunk
+                if cpu_slots is not None:
+                    slots = mapping.update_slots[start:end]
+                    first = int(slots[0])
+                    contiguous = np.all(np.diff(slots) == 1)
+                    target = (
+                        cpu_slots[first : first + len(slots)]
+                        if contiguous
+                        else np.empty((len(slots), self.rank_shape[1]), dtype=self.rank_dtype)
+                    )
+                    count = rank_reader.read_into(
+                        mapping.rows_to_read[start:end], target, **rank_read_options
+                    )
+                    if not contiguous:
+                        cpu_slots[slots] = target
+                    return count
                 return rank_reader.read_into(
-                    mapping.rows_to_read[start:end], host_ranks[start:end]
+                    mapping.rows_to_read[start:end], host_ranks[start:end], **rank_read_options
                 )
 
-            read_started = time.perf_counter()
             read_bytes = 0
             if chunks:
                 read_bytes = sum(read_executor.map(read_chunk, chunks))
                 if host_ranks is None:
                     raise RuntimeError("Missing populated host rank-window buffer")
-                if bucket_rows > new_rows:
+                if cpu_slots is None and bucket_rows > new_rows:
                     host_ranks[new_rows:] = host_ranks[new_rows - 1]
             read_seconds = time.perf_counter() - read_started
 
             update_slots = mapping.update_slots
-            if bucket_rows > update_slots.size:
+            if cpu_slots is None and multi_window and bucket_rows > update_slots.size:
                 padded_slots = np.empty(bucket_rows, dtype=np.int32)
                 padded_slots[: update_slots.size] = update_slots
                 padded_slots[update_slots.size :] = update_slots[-1]
@@ -996,6 +1197,31 @@ class MarkerScoreCalculator:
             if cache_for_window is None:
                 raise RuntimeError("Rank cache was not transferred to the device")
             focal_cells = prepared.bounds.end - prepared.bounds.start
+            # Expression filtering reuses a row minimum for every reference to
+            # that rank row. Refresh after slot updates, including retained rows.
+            # For short tails a direct gather reduces fewer rows than the cache.
+            rank_minima = None
+            stream_neighbors = cache_for_window.device.platform == "cpu"
+            if (
+                self.cross_slice_strategy == MarkerScoreCrossSliceStrategy.HIERARCHICAL_POOL
+                and not self.no_expression_fraction
+                and focal_cells * neighbor_indices.shape[1] > cache_for_window.shape[0]
+            ):
+                rank_minima = jnp.min(cache_for_window, axis=1)
+
+            table = None
+            if (
+                stream_neighbors
+                and rank_minima is not None
+                and cache_for_window.dtype == prepared.weights.dtype == np.float16
+                and self.num_homogeneous_per_slice <= 32
+            ):
+                table = getattr(self, "_score_table", None)
+                if (
+                    table is None
+                    and focal_cells * self.n_slices * cache_for_window.shape[1] >= 32_000_000
+                ):
+                    table = self._score_table = _cpu_score_table(self.global_log_gmean)
 
             def calculate_batch(
                 payload: tuple[int, int, int],
@@ -1008,7 +1234,18 @@ class MarkerScoreCalculator:
                 )
                 device_neighbors = jax.device_put(local_neighbors)
                 device_weights = jax.device_put(weights)
-                if self.cross_slice_strategy == MarkerScoreCrossSliceStrategy.HIERARCHICAL_POOL:
+                if table is not None and rank_minima is not None:
+                    offsets, sums = _slice_score_offsets(
+                        cache_for_window,
+                        device_neighbors,
+                        device_weights,
+                        rank_minima,
+                        (batch_size, self.n_slices, self.num_homogeneous_per_slice),
+                        self.global_log_gmean,
+                        self.global_expr_frac,
+                    )
+                    marker_scores = _pool_table_scores(offsets, sums, table)
+                elif self.cross_slice_strategy == MarkerScoreCrossSliceStrategy.HIERARCHICAL_POOL:
                     marker_scores = compute_marker_scores_3d_from_cache_jax(
                         cache_for_window,
                         device_neighbors,
@@ -1019,6 +1256,8 @@ class MarkerScoreCalculator:
                         self.global_log_gmean,
                         self.global_expr_frac,
                         self.no_expression_fraction,
+                        rank_minima,
+                        stream_neighbors,
                     )
                 else:
                     marker_scores = compute_marker_scores_from_cache_jax(
@@ -1035,6 +1274,7 @@ class MarkerScoreCalculator:
                 return batch_id, output, output_indices
 
             pending = deque()
+            blocks = []
 
             def finish_one() -> None:
                 nonlocal compute_future_wait_seconds, writer_queue_wait_seconds
@@ -1042,10 +1282,25 @@ class MarkerScoreCalculator:
                 batch_id, marker_scores, output_indices = pending.popleft().result()
                 compute_future_wait_seconds += time.perf_counter() - wait_started
                 self.writer.check_errors()
+                progress.advance(progress_task)
+                # Futures are drained in submission order. Only sequential
+                # output can be combined, and never across cache windows.
+                if write_group > 1:
+                    blocks.append(marker_scores)
+                    if len(blocks) < write_group and (
+                        output_indices.stop < output_start + prepared.bounds.end
+                    ):
+                        return
+                    marker_scores = (
+                        np.concatenate(blocks, axis=0) if len(blocks) > 1 else blocks[0]
+                    )
+                    blocks.clear()
+                    output_indices = slice(
+                        output_indices.stop - len(marker_scores), output_indices.stop
+                    )
                 wait_started = time.perf_counter()
                 self.writer.write_queue.put((batch_id, marker_scores, output_indices))
                 writer_queue_wait_seconds += time.perf_counter() - wait_started
-                progress.advance(progress_task)
 
             for start in range(0, focal_cells, batch_size):
                 end = min(start + batch_size, focal_cells)
@@ -1118,6 +1373,11 @@ class MarkerScoreCalculator:
                         current = prepare_window(window_index, bounds, read_executor)
                         update_seconds = update_device_cache(current)
                         compute_window(current, compute_executor, progress, task)
+                        if cpu_slots is not None:
+                            # compute_window drained every future into host
+                            # scores. End the borrow before mutating slots.
+                            device_cache.delete()
+                            device_cache = None
                         total_unique_rows += current.mapping.unique_rows.size
                         total_new_rows += current.mapping.rows_to_read.size
                         total_retained_rows += current.mapping.retained_rows
@@ -1131,10 +1391,10 @@ class MarkerScoreCalculator:
         writer_drain_seconds = time.perf_counter() - drain_started
         self.writer.check_errors()
         completed = self.writer.get_completed_count()
-        if completed != total_batches or next_batch_id != total_batches:
+        if completed != total_writes or next_batch_id != total_batches:
             raise RuntimeError(
-                "Rank-cache marker-score path wrote/submitted "
-                f"{completed}/{next_batch_id}/{total_batches} batches"
+                f"Rank-cache marker scores: {completed}/{total_writes} writes, "
+                f"{next_batch_id}/{total_batches} compute batches"
             )
         elapsed = time.perf_counter() - started
         cells_per_second = n_focal_cells / elapsed
@@ -1160,9 +1420,6 @@ class MarkerScoreCalculator:
             "during cache loading (includes any page-cache hits)."
         )
 
-        device_cache = None
-        gc.collect()
-
     def _find_homogeneous_spots(
         self,
         adata: ad.AnnData,
@@ -1174,14 +1431,8 @@ class MarkerScoreCalculator:
         slice_ids: np.ndarray | None,
         rank_shape: tuple[int, int],
         high_quality_mask: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray, int] | None:
-        """
-        Prepare batch data for a cell type
-
-        Returns:
-            Tuple of (neighbor_indices, cell_sims, niche_sims, cell_indices_sorted, n_cells)
-            or None if cell type should be skipped
-        """
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Return rank indices, cell weights and source rows in processing order."""
         # Get cells of this type, excluding NaN values
         if annotation_key is None:
             cell_mask = np.ones(adata.n_obs, dtype=bool)
@@ -1215,8 +1466,6 @@ class MarkerScoreCalculator:
                 n_adjacent_slices=self.config.n_adjacent_slices,
             )
         )
-        gc.collect()
-
         # Validate neighbor indices
         if neighbor_indices.size == 0:
             raise ValueError(f"No homogeneous-neighbor slots were generated for {cell_type}")
@@ -1230,21 +1479,43 @@ class MarkerScoreCalculator:
                 f"allowed=[-1, {max_valid_idx}]"
             )
 
-        # A missing cross-section slot is represented by index -1 and weight 0.
-        # Substitute the focal row before rank access; its rank is multiplied by
-        # zero, so this only makes the rank-read index valid and does not change
-        # either marker-score strategy. Preserve -1 in the AnnData diagnostics.
-        neighbor_indices_for_storage = neighbor_indices
-        invalid_neighbors = neighbor_indices < 0
-        if np.any(invalid_neighbors):
-            if np.any(cell_sims[invalid_neighbors] != 0):
-                raise ValueError(
-                    "Invalid homogeneous neighbors must have zero marker-score weight"
-                )
-            neighbor_indices = neighbor_indices.copy()
-            focal_rows = np.broadcast_to(cell_indices[:, None], neighbor_indices.shape)
-            neighbor_indices[invalid_neighbors] = focal_rows[invalid_neighbors]
-            missing_count = int(invalid_neighbors.sum())
+        # Store once in observation order before rearranging the much larger
+        # neighbor matrices for rank reads. The niche scores aren't needed
+        # after this point. Keep -1 in diagnostics, never in rank indices.
+        missing_count = 0
+        if min_neighbor_idx < 0:
+            block_rows = max(1, (1 << 20) // neighbor_indices.shape[1])
+            for start in range(0, n_cells, block_rows):
+                block = slice(start, start + block_rows)
+                missing = neighbor_indices[block] < 0
+                if np.any(cell_sims[block][missing] != 0):
+                    raise ValueError(
+                        "Invalid homogeneous neighbors must have zero marker-score weight"
+                    )
+                missing_count += int(missing.sum())
+
+        counts = self._save_homogeneous_data_to_adata(
+            adata=adata,
+            neighbor_indices=neighbor_indices,
+            cell_sims=cell_sims,
+            niche_sims=niche_sims,
+            cell_indices_sorted=cell_indices,
+            has_real_niche_embedding=self.config.latent_representation_niche is not None,
+        )
+        del niche_sims
+        few_neighbors = np.count_nonzero(counts <= 5)
+        if few_neighbors:
+            logger.warning(
+                f"Cell type {cell_type}: {few_neighbors} cells can't find enough homogeneous neighbors"
+            )
+
+        if missing_count:
+            # The builder owns this array; AnnData received a copy above.
+            # The replacement has zero weight, so it only makes rank access safe.
+            for start in range(0, n_cells, block_rows):
+                block = slice(start, start + block_rows)
+                indices = neighbor_indices[block]
+                np.copyto(indices, cell_indices[block, None], where=indices < 0)
             logger.info(
                 f"Replaced {missing_count} zero-weight missing-neighbor slots with focal rank rows"
             )
@@ -1271,33 +1542,7 @@ class MarkerScoreCalculator:
                 neighbor_weights=cell_sims[:, : self.config.homogeneous_neighbors],
             )
 
-        neighbor_indices = neighbor_indices[row_order]
-        neighbor_indices_for_storage = neighbor_indices_for_storage[row_order]
-        cell_sims = cell_sims[row_order]
-        if niche_sims is not None:
-            niche_sims = niche_sims[row_order]
-        cell_indices_sorted = cell_indices[row_order]
-
-        # Save homogeneous neighbor data to adata
-        has_real_niche_embedding = self.config.latent_representation_niche is not None
-        self._save_homogeneous_data_to_adata(
-            adata=adata,
-            neighbor_indices=neighbor_indices_for_storage,
-            cell_sims=cell_sims,
-            niche_sims=niche_sims,
-            cell_indices_sorted=cell_indices_sorted,
-            has_real_niche_embedding=has_real_niche_embedding,
-        )
-
-        # warning for cells not find homo neighbors
-        homo_neighbor_count = np.count_nonzero(cell_sims > 0, axis=1)
-        zero_homo_neighbor_mask = homo_neighbor_count <= 5
-        if np.any(zero_homo_neighbor_mask):
-            logger.warning(
-                f"Cell type {cell_type}: {zero_homo_neighbor_mask.sum()} cells can't find enough homogeneous neighbors"
-            )
-
-        return neighbor_indices, cell_sims, niche_sims, cell_indices_sorted, n_cells
+        return neighbor_indices[row_order], cell_sims[row_order], cell_indices[row_order]
 
     def _save_homogeneous_data_to_adata(
         self,
@@ -1307,18 +1552,8 @@ class MarkerScoreCalculator:
         niche_sims: np.ndarray | None,
         cell_indices_sorted: np.ndarray,
         has_real_niche_embedding: bool,
-    ):
-        """
-        Save homogeneous neighbor data to adata obsm and obs.
-
-        Args:
-            adata: AnnData object to save data to
-            neighbor_indices: (n_cells, k) array of neighbor indices
-            cell_sims: (n_cells, k) array of cell similarity scores
-            niche_sims: (n_cells, k) array of niche similarity scores or None
-            cell_indices_sorted: (n_cells,) array of cell indices in sorted order
-            has_real_niche_embedding: Whether real niche embedding was provided
-        """
+    ) -> np.ndarray:
+        """Write neighbors to the supplied observation rows and return their valid counts."""
         # Initialize obsm matrices if they don't exist
         if "gsMap_homo_indices" not in adata.obsm.keys() or (
             adata.obsm["gsMap_homo_indices"].shape[1] != neighbor_indices.shape[1]
@@ -1359,29 +1594,16 @@ class MarkerScoreCalculator:
         if has_real_niche_embedding and "gsMap_homo_niche_sims_median" not in adata.obs.columns:
             adata.obs["gsMap_homo_niche_sims_median"] = np.nan
 
-        # Calculate statistics for each cell (only consider valid neighbors where cell_sims > 0)
-        valid_mask = cell_sims > 0  # (n_cells, k) boolean mask
-
-        # Count of valid homogeneous neighbors
-        homo_neighbor_count = valid_mask.sum(axis=1)
-        adata.obs.loc[adata.obs.index[cell_indices_sorted], "gsMap_homo_neighbor_count"] = (
-            homo_neighbor_count
+        # Niche values are selected by the *cell* weights, not their own sign.
+        counts, cells, niches = _neighbor_statistics(
+            cell_sims, niche_sims if has_real_niche_embedding else None
         )
-
-        # Median of cell similarity (only for valid neighbors)
-        cell_sims_masked = np.where(valid_mask, cell_sims, np.nan)
-        cell_sims_median = np.nanmedian(cell_sims_masked, axis=1)
-        adata.obs.loc[adata.obs.index[cell_indices_sorted], "gsMap_homo_cell_sims_median"] = (
-            cell_sims_median
-        )
-
-        # Median of niche similarity (only for valid neighbors, only if niche embedding provided)
-        if has_real_niche_embedding and niche_sims is not None:
-            niche_sims_masked = np.where(valid_mask, niche_sims, np.nan)
-            niche_sims_median = np.nanmedian(niche_sims_masked, axis=1)
-            adata.obs.loc[adata.obs.index[cell_indices_sorted], "gsMap_homo_niche_sims_median"] = (
-                niche_sims_median
-            )
+        labels = adata.obs.index[cell_indices_sorted]
+        adata.obs.loc[labels, "gsMap_homo_neighbor_count"] = counts
+        adata.obs.loc[labels, "gsMap_homo_cell_sims_median"] = cells
+        if niches is not None:
+            adata.obs.loc[labels, "gsMap_homo_niche_sims_median"] = niches
+        return counts
 
     def _calculate_marker_scores_by_cell_type(
         self,
@@ -1411,7 +1633,7 @@ class MarkerScoreCalculator:
         if prepared is None:
             return
 
-        neighbor_indices, cell_sims, _niche_sims, cell_indices_sorted, _n_cells = prepared
+        neighbor_indices, cell_sims, cell_indices_sorted = prepared
         marker_rows = self.marker_row_writer.append(cell_indices_sorted)
         self._calculate_marker_scores_with_rank_cache(
             cell_type,
@@ -1524,6 +1746,9 @@ class MarkerScoreCalculator:
             # permutation or the completed marker memmap.
             logger.info("Closing the marker-score writer...")
             self.writer.close()
+            # Do not replace the observation metadata or publish scores for
+            # an incomplete project-side rank checkpoint.
+            rank_memmap.finish_copy()
 
             logger.info(f"Saving updated AnnData with homogeneous spot matrices to {adata_path}")
             # This file was already published by the rank step; replace it atomically so
@@ -1533,12 +1758,16 @@ class MarkerScoreCalculator:
             with atomic_output(adata_path) as temporary:
                 adata.write_h5ad(temporary)
             row_layout = self.marker_row_writer.finalize()
-            output_memmap.close(
+            output_memmap.publish(
                 metadata_updates={
                     "marker_score_layout_version": MARKER_SCORE_LAYOUT_VERSION,
                     "row_layout": row_layout,
                 }
             )
+            hook = marker_publish_hook.get()
+            if output_memmap.using_tmp and hook is not None:
+                hook(output_memmap)
+            output_memmap.close()
             completed = True
         finally:
             # Cleanup must also run for JAX errors, asynchronous writer errors,

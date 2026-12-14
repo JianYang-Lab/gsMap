@@ -103,6 +103,8 @@ def test_torch_dlpack_gpu_stream_dependency_and_lifetime():
     stream = torch.cuda.Stream()
     results = []
     try:
+        assert backend.sparse_weight.crow_indices().dtype == torch.int32
+        assert backend.sparse_weight.col_indices().dtype == torch.int32
         with torch.cuda.stream(stream):
             for i in range(24):
                 marker = rng.random((64, 17 + i % 3), dtype=np.float32)
@@ -238,6 +240,44 @@ def test_chunk_source_reads_noncontiguous_sample_rows_correctly():
     np.testing.assert_array_equal(deferred[4], marker_scores[[0, 2, 4]][:, [0, 2]].T)
     assert list(deferred[1]) == ["cell0", "cell2", "cell4"]
     assert deferred[2:4] == (0, 5)
+
+
+@pytest.mark.parametrize("batch", [100, 400])
+def test_shared_marker_prefetch_preserves_half_patterns_and_closes_reader(tmp_path, batch):
+    from gsMap.spatial_ldsc.execution.prefetch import prefetched_chunks
+
+    shape = (batch * 2 + 3, 1024)
+    values = np.arange(np.prod(shape), dtype=np.uint16).view("f2").reshape(shape)
+    matrix = np.memmap(tmp_path / "marker.dat", mode="w+", dtype="f2", shape=shape)
+    matrix[:] = values
+    matrix.flush()
+    genes = np.r_[np.arange(1023, -1, -1), 12, 0]
+    source = SpatialLDChunkSource(
+        "weight_matrix",
+        [0, batch, 2 * batch],
+        batch,
+        len(matrix),
+        np.arange(len(matrix)),
+        np.arange(len(matrix)),
+        marker_score_adata=SimpleNamespace(X=matrix),
+        marker_score_gene_indices=genes,
+    )
+    try:
+        chunks = prefetched_chunks(source, SimpleNamespace(ldsc_read_workers=2))
+        assert next(chunks)[2:4] == (0, batch)
+        assert source._matrix_reader is not None
+        chunks.close()
+        assert source._matrix_reader is None
+        for _, _, lo, hi, result in prefetched_chunks(source, SimpleNamespace()):
+            expected = values[lo:hi, genes].T.astype("f")
+            np.testing.assert_array_equal(result.view("u4"), expected.view("u4"))
+        assert source._matrix_reader is None
+        source.marker_score_gene_indices = slice(10, 30, 2)
+        for _, _, lo, hi, result in prefetched_chunks(source, SimpleNamespace()):
+            expected = values[lo:hi, 10:30:2].T.astype("f")
+            np.testing.assert_array_equal(result.view("u4"), expected.view("u4"))
+    finally:
+        matrix._mmap.close()
 
 
 def test_sequential_marker_window_matches_individual_memmap_reads(tmp_path):

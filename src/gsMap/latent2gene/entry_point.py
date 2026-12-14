@@ -3,6 +3,7 @@ Main entry point for the latent2gene subpackage
 """
 
 import logging
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,10 @@ from .rank_calculator import RankCalculator
 
 logger = logging.getLogger(__name__)
 console = Console()
+
+# Quick Mode can start independent downstream work once the sampled embeddings
+# are readable. Standalone latent2gene never imports or initializes the report.
+_rank_ready_hook = ContextVar("gsmap_rank_ready_hook", default=None)
 
 
 def _latent2gene_metadata(
@@ -196,7 +201,7 @@ def run_latent_to_gene(config: LatentToGeneConfig) -> dict[str, Any]:
         else:
             logger.info("Step 1/2: rank calculation and concatenation")
 
-        rank_calculator = RankCalculator(config)
+        rank_calculator = RankCalculator(config, overlap_rank_copy=True)
 
         # Use sample_h5ad_dict from config (already validated in config.__post_init__)
         logger.info(f"Found {len(config.sample_h5ad_dict)} samples to process")
@@ -225,6 +230,9 @@ def run_latent_to_gene(config: LatentToGeneConfig) -> dict[str, Any]:
         rank_memmap_handle if rank_memmap_handle is not None else rank_outputs["rank_memmap"]
     )
     try:
+        on_ready = _rank_ready_hook.get()
+        if on_ready is not None:
+            on_ready()
         marker_scores_path = marker_calculator.calculate_marker_scores(
             adata_path=rank_outputs["concatenated_latent_adata"],
             rank_memmap_path=rank_runtime_source,

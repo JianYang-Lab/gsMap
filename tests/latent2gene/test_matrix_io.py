@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from gsMap.latent2gene.memmap_io import MemMapDense
-from gsMap.utils.matrix_io import MatrixRowReader, row_read_spans
+from gsMap.utils.matrix_io import MatrixRowReader, plan_row_read_tasks, row_read_spans
 
 
 @pytest.mark.parametrize("rows", [[0, 1, 2, 5, 7], [7, 1, 1, 0], [], [7]])
@@ -28,6 +28,97 @@ def test_positional_reads_preserve_order_and_memmap_view_offset(tmp_path, rows, 
         with pytest.raises(OSError):
             os.fstat(fd)
     matrix._mmap.close()
+
+
+def test_sparse_row_runs_honor_offset_read_limits_and_short_reads(tmp_path, monkeypatch):
+    matrix = np.memmap(tmp_path / "sparse.dat", mode="w+", shape=(400, 5), dtype="f2", offset=128)
+    matrix[:] = np.arange(matrix.size).reshape(matrix.shape)
+    matrix.flush()
+    rows = np.arange(0, 330, 5, dtype=np.int32)
+    rows[4] = rows[3] + 1
+    expected = matrix[3:][rows]
+    original = os.preadv
+
+    def short(fd, buffers, offset):
+        assert len(buffers[0]) <= 80
+        return original(fd, [buffers[0][:7]], offset)
+
+    try:
+        with MatrixRowReader(matrix[3:]) as reader:
+            output = np.empty_like(expected)
+            monkeypatch.setattr(os, "preadv", short)
+            assert reader.read_into(rows, output, max_bytes=80, max_overread=1) == output.nbytes
+            np.testing.assert_array_equal(output, expected)
+            monkeypatch.setattr(os, "preadv", lambda *args: 0)
+            with pytest.raises(EOFError):
+                reader.read_into(rows, output, max_overread=1)
+    finally:
+        matrix._mmap.close()
+
+
+def test_gapped_vector_read_resumes_inside_data_and_gaps(tmp_path, monkeypatch):
+    matrix = np.memmap(tmp_path / "gaps.dat", mode="w+", shape=(70, 5), dtype="f2", offset=128)
+    matrix[:] = np.arange(matrix.size).reshape(matrix.shape)
+    matrix.flush()
+    rows = np.array([0, 1, 3, 6, 7, 9, 11, 13, 40, 42])
+    output = np.empty((len(rows), 5), dtype=matrix.dtype)
+    original = os.preadv
+    calls = []
+
+    def partial(fd, buffers, offset):
+        calls.append((len(buffers), offset))
+        if len(calls) == 1:
+            raise InterruptedError
+        first = buffers[:2]
+        first[-1] = first[-1][:3]
+        return original(fd, first, offset)
+
+    try:
+        with MatrixRowReader(matrix[2:]) as reader:
+            monkeypatch.setattr(os, "preadv", partial)
+            assert reader.read_into(rows, output) == 17 * matrix.strides[0]
+            assert calls[0][0] > 1
+            np.testing.assert_array_equal(output, matrix[2:][rows])
+            monkeypatch.setattr(os, "preadv", lambda *args: 0)
+            with pytest.raises(EOFError):
+                reader.read_into(rows, output)
+    finally:
+        matrix._mmap.close()
+
+
+def test_balanced_tasks_preserve_all_read_ranges_and_row_order(tmp_path):
+    rows = np.r_[np.arange(500), np.arange(600, 4600, 8), np.arange(5000, 5150, 2)]
+    matrix = np.memmap(tmp_path / "mixed.dat", mode="w+", shape=(5200, 7), dtype="i4")
+    matrix[:] = np.arange(matrix.size).reshape(matrix.shape)
+    matrix.flush()
+    width = matrix.strides[0]
+
+    def requests(tasks):
+        return sorted(
+            (start + i, start + j)
+            for start, end in tasks
+            for i, j in row_read_spans(rows[start:end], width)
+        )
+
+    try:
+        original = plan_row_read_tasks(rows, width, batch_rows=500, balance=False)
+        tasks = plan_row_read_tasks(rows, width, batch_rows=500, balance=True)
+        assert original == [(0, 500), (500, 1000), (1000, len(rows))]
+        assert (0, 500) in tasks
+        assert tasks[0] == (500, 564)
+        assert requests(tasks) == requests(original)
+        assert all(len(requests([task])) <= 64 for task in tasks)
+        output = np.empty((len(rows), 7), dtype=matrix.dtype)
+        with MatrixRowReader(matrix) as reader, ThreadPoolExecutor(4) as pool:
+
+            def read(pair):
+                i, j = pair
+                return reader.read_into(rows[i:j], output[i:j])
+
+            assert sum(pool.map(read, tasks)) <= 2 * output.nbytes
+            np.testing.assert_array_equal(output, matrix[rows])
+    finally:
+        matrix._mmap.close()
 
 
 def test_read_short_interrupted_and_truncated(tmp_path, monkeypatch):

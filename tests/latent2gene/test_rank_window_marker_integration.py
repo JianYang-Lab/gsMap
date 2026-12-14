@@ -1,12 +1,34 @@
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from gsMap.config import MarkerScoreCrossSliceStrategy
 from gsMap.latent2gene.marker_scores import (
     MarkerScoreCalculator,
+    _marker_write_plan,
+    compute_marker_scores_3d_from_cache_jax,
     compute_marker_scores_from_cache_jax,
 )
+
+
+def test_grouped_marker_write_plan_bounds_memory():
+    output = SimpleNamespace(
+        using_tmp=False, filesystem_type="lustre", shape=(200000, 15201), dtype=np.float16
+    )
+    group, capacity = _marker_write_plan(output, 25, 2, 20)
+    assert group == 4
+    assert capacity > 0
+    assert group * (capacity + 2 + 2) <= 20 + 2
+    assert _marker_write_plan(output, 200, 2, 20) == (1, 20)
+    assert _marker_write_plan(output, 25, 2, 1) == (1, 1)
+    output.using_tmp = True
+    assert _marker_write_plan(output, 25, 2, 20) == (1, 20)
+    output.using_tmp = False
+    output.filesystem_type = "ext4"
+    assert _marker_write_plan(output, 25, 2, 20) == (1, 20)
 
 
 class _ImmediateWriteQueue:
@@ -39,19 +61,22 @@ class _Writer:
         return self.completed
 
 
-@pytest.mark.parametrize("cache_rows", [3, 5], ids=["multiple-windows", "one-window"])
-@pytest.mark.parametrize("prefetch_and_retain", [False, True])
+@pytest.mark.parametrize(
+    "cache_rows", [3, 5, 4096], ids=["multiple-windows", "one-window", "padded-window"]
+)
+@pytest.mark.parametrize(("prefetch", "retain"), [(False, False), (True, True), (False, True)])
 @pytest.mark.parametrize(
     ("output_rows", "expected_rows"),
     [
         (np.asarray([2, 0, 3, 1], dtype=np.int64), np.asarray([2, 0, 3, 1])),
-        (slice(0, 4), np.arange(4)),
+        (slice(1, 5), np.arange(1, 5)),
     ],
     ids=["indexed-output", "sequential-output"],
 )
 def test_unified_rank_cache_matches_full_rank_matrix(
     cache_rows,
-    prefetch_and_retain,
+    prefetch,
+    retain,
     output_rows,
     expected_rows,
 ):
@@ -73,7 +98,8 @@ def test_unified_rank_cache_matches_full_rank_matrix(
     calculator.rank_shape = ranks.shape
     calculator.rank_dtype = ranks.dtype
     calculator.writer = _Writer(ranks.shape)
-    calculator.marker_batch_size = 2
+    calculator._write_group = 3
+    calculator.marker_batch_size = 1
     calculator.rank_read_workers = 2
     calculator.compute_workers = 2
     calculator.compute_pending_limit = 2
@@ -86,8 +112,8 @@ def test_unified_rank_cache_matches_full_rank_matrix(
     calculator.cell_type_rank_cache_limit_bytes = (
         cache_rows * ranks.shape[1] * ranks.dtype.itemsize
     )
-    calculator.rank_window_prefetch = prefetch_and_retain
-    calculator.rank_window_adjacent_retention = prefetch_and_retain
+    calculator.rank_window_prefetch = prefetch
+    calculator.rank_window_adjacent_retention = retain
 
     calculator._calculate_marker_scores_with_rank_cache(
         "synthetic",
@@ -113,3 +139,44 @@ def test_unified_rank_cache_matches_full_rank_matrix(
     expected[expected_rows] = expected_in_trace_order
 
     assert np.array_equal(calculator.writer.output, expected)
+    assert calculator.writer.completed == (2 if isinstance(output_rows, slice) else 4)
+
+
+@pytest.mark.parametrize("prefetch", [True, False])
+def test_hierarchical_rank_minima_follow_reused_slots(prefetch):
+    rng = np.random.default_rng(47)
+    ranks = rng.random((8, 19)).astype(np.float16)
+    # Each successive window retains two rows but overwrites the other slots.
+    neighbors = np.arange(6, dtype=np.int32)[:, None] + np.arange(3, dtype=np.int32)
+    weights = np.ones_like(neighbors, dtype=np.float16)
+    weights[3, 2] = 0
+    calc = object.__new__(MarkerScoreCalculator)
+    calc.rank_values = ranks
+    calc.rank_shape = ranks.shape
+    calc.rank_dtype = ranks.dtype
+    calc.writer = _Writer((len(neighbors), ranks.shape[1]))
+    calc.marker_batch_size = 3
+    calc.rank_read_workers = calc.compute_workers = calc.compute_pending_limit = 2
+    calc.cross_slice_strategy = MarkerScoreCrossSliceStrategy.HIERARCHICAL_POOL
+    calc.n_slices = 3
+    calc.num_homogeneous_per_slice = 1
+    calc.global_log_gmean = jnp.zeros(ranks.shape[1], dtype=jnp.float32)
+    calc.global_expr_frac = jnp.zeros_like(calc.global_log_gmean)
+    calc.no_expression_fraction = False
+    calc.cell_type_rank_cache_limit_bytes = 4 * ranks.strides[0]
+    calc.rank_window_prefetch = prefetch
+    calc.rank_window_adjacent_retention = True
+    calc._calculate_marker_scores_with_rank_cache(
+        "synthetic", neighbors, weights, slice(0, len(neighbors))
+    )
+    reference = compute_marker_scores_3d_from_cache_jax(
+        ranks,
+        neighbors,
+        weights,
+        len(neighbors),
+        3,
+        1,
+        calc.global_log_gmean,
+        calc.global_expr_frac,
+    )
+    np.testing.assert_array_equal(calc.writer.output, reference)

@@ -23,7 +23,10 @@ def pread_into(fd: int, values: np.ndarray, offset: int) -> None:
         raise ValueError("Positional read target must be writable and C-contiguous")
     if not values.size:
         return
-    view = memoryview(values).cast("B")
+    _pread_exact(fd, memoryview(values).cast("B"), offset)
+
+
+def _pread_exact(fd: int, view: memoryview, offset: int) -> None:
     done = 0
     while done < view.nbytes:
         try:
@@ -33,6 +36,42 @@ def pread_into(fd: int, values: np.ndarray, offset: int) -> None:
         if count <= 0:
             raise EOFError(f"Unexpected end of matrix after {done:,}/{view.nbytes:,} bytes")
         done += count
+
+
+def _preadv_exact(fd: int, buffers: list[memoryview], offset: int, remaining: int) -> None:
+    """Fill a short list of byte views, resuming even within a discarded gap."""
+    while buffers:
+        try:
+            count = os.preadv(fd, buffers, offset)
+        except InterruptedError:
+            continue
+        if count <= 0:
+            raise EOFError(f"Unexpected end of matrix at byte {offset:,}")
+        if count == remaining:
+            return
+        remaining -= count
+        offset += count
+        while buffers and count >= len(buffers[0]):
+            count -= len(buffers.pop(0))
+        if count:
+            buffers[0] = buffers[0][count:]
+
+
+def read_row_runs(fd: int, rows: np.ndarray, output: np.ndarray, offset: int = 0) -> None:
+    """Read exact runs into a caller-validated contiguous buffer, without gap copies."""
+    if rows.ndim != 1 or len(rows) != len(output):
+        raise ValueError("Row selection and destination lengths must match")
+    if not output.size:
+        return
+    row_bytes = output.nbytes // len(output)
+    starts = np.r_[0, np.flatnonzero(np.diff(rows) != 1) + 1]
+    destinations = (starts * row_bytes).tolist()
+    offsets = (rows[starts].astype(np.int64) * row_bytes + offset).tolist()
+    view = memoryview(output).cast("B")
+    for first, last, position in zip(
+        destinations, destinations[1:] + [view.nbytes], offsets, strict=True
+    ):
+        _pread_exact(fd, view[first:last], position)
 
 
 def pwrite_rows(
@@ -94,7 +133,7 @@ def pwrite_rows(
 
 
 def row_read_spans(
-    rows: np.ndarray,
+    rows: np.ndarray | list[int],
     row_bytes: int,
     *,
     max_bytes: int = _READ_BUFFER_BYTES,
@@ -110,15 +149,47 @@ def row_read_spans(
         raise ValueError("Row/read sizes must be positive and read amplification at least one")
     max_rows = max(1, max_bytes // row_bytes)
     max_gap = max_gap_bytes // row_bytes
+    # Avoid repeated NumPy scalar access in this tight planning loop.
+    if isinstance(rows, np.ndarray):
+        rows = rows.tolist()
     start = 0
     for end in range(1, len(rows)):
-        span = int(rows[end]) - int(rows[start]) + 1
-        gap = int(rows[end]) - int(rows[end - 1]) - 1
+        span = rows[end] - rows[start] + 1
+        gap = rows[end] - rows[end - 1] - 1
         if span > max_rows or span > (end - start + 1) * max_overread or gap > max_gap:
             yield start, end
             start = end
     if start < len(rows):
         yield start, len(rows)
+
+
+def plan_row_read_tasks(
+    rows: np.ndarray, row_bytes: int, *, batch_rows: int, balance: bool
+) -> list[tuple[int, int]]:
+    """Bound remote tasks by request count as well as by row count.
+
+    Split only at boundaries of the original coalesced reads. The same
+    bytes are requested and each worker writes to a disjoint output slice.
+    Keep the lightweight fixed batches for local and in-memory reads.
+    """
+    if batch_rows <= 0:
+        raise ValueError("batch_rows must be positive")
+    blocks = [(i, min(i + batch_rows, len(rows))) for i in range(0, len(rows), batch_rows)]
+    if not balance or len(rows) <= 64:
+        return blocks
+    tasks = []
+    for first, end in blocks:
+        left, requests = first, 0
+        for _, stop in row_read_spans(rows[first:end], row_bytes):
+            requests += 1
+            if requests == 64:
+                tasks.append((requests, left, first + stop))
+                left, requests = first + stop, 0
+        if requests:
+            tasks.append((requests, left, end))
+    # Drain long tasks first to avoid waiting on a single sparse tail.
+    tasks.sort(key=lambda item: item[0], reverse=True)
+    return [(left, right) for _, left, right in tasks]
 
 
 class MatrixRowReader:
@@ -198,21 +269,49 @@ class MatrixRowReader:
             count = self.read_into(unique, values, max_bytes=max_bytes, max_overread=max_overread)
             output[:] = values[inverse]
             return count
+        # Use exact runs on local scratch. On remote storage, coalescing
+        # nearby requests saves round trips even for sparse windows.
+        if max_bytes > 0 and max_overread == 1 and len(indices) >= 32:
+            chunk_rows = max(1, max_bytes // self.row_bytes)
+            for start in range(0, len(indices), chunk_rows):
+                part = slice(start, start + chunk_rows)
+                read_row_runs(self.fd, indices[part], output[part], self.offset)
+            return output.nbytes
         read_bytes = 0
+        positions = indices.tolist()
+        view = memoryview(output).cast("B")
+        gap_buffer = memoryview(b"")
         for first, end in row_read_spans(
-            indices, self.row_bytes, max_bytes=max_bytes, max_overread=max_overread
+            positions, self.row_bytes, max_bytes=max_bytes, max_overread=max_overread
         ):
-            source_start = int(indices[first])
-            span_rows = int(indices[end - 1]) - source_start + 1
-            contiguous = span_rows == end - first
-            buffer = (
-                output[first:end]
-                if contiguous
-                else np.empty((span_rows, self.matrix.shape[1]), dtype=self.matrix.dtype)
-            )
-            pread_into(self.fd, buffer, self.offset + source_start * self.row_bytes)
-            read_bytes += buffer.nbytes
-            if not contiguous:
+            source_start = positions[first]
+            span_rows = positions[end - 1] - source_start + 1
+            position = self.offset + source_start * self.row_bytes
+            read_bytes += span_rows * self.row_bytes
+            if span_rows == end - first:
+                _pread_exact(
+                    self.fd, view[first * self.row_bytes : end * self.row_bytes], position
+                )
+            elif end - first <= 8:
+                # Scatter a short gapped span directly into its destination.
+                # At most 15 vectors (POSIX guarantees at least 16). Longer
+                # spans use the contiguous staging buffer below.
+                skipped = (span_rows - (end - first)) * self.row_bytes
+                if len(gap_buffer) < skipped:
+                    gap_buffer = memoryview(np.empty(skipped, dtype=np.uint8))
+                buffers = []
+                left, used = first, 0
+                for i in range(first + 1, end):
+                    gap = (positions[i] - positions[i - 1] - 1) * self.row_bytes
+                    if gap:
+                        buffers.append(view[left * self.row_bytes : i * self.row_bytes])
+                        buffers.append(gap_buffer[used : used + gap])
+                        left, used = i, used + gap
+                buffers.append(view[left * self.row_bytes : end * self.row_bytes])
+                _preadv_exact(self.fd, buffers, position, span_rows * self.row_bytes)
+            else:
+                buffer = np.empty((span_rows, self.matrix.shape[1]), dtype=self.matrix.dtype)
+                pread_into(self.fd, buffer, position)
                 output[first:end] = buffer[indices[first:end] - source_start]
         return read_bytes
 

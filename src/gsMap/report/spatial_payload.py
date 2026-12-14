@@ -198,7 +198,9 @@ def _stratified_positions(
     if candidate_size < n_rows:
         rng = np.random.default_rng(random_state)
         relevant_columns = [
-            column for column in ["sample_name", *annotation_columns[:1]] if column in metadata
+            column
+            for column in dict.fromkeys(["sample_name", *annotation_columns[:1]])
+            if column in metadata
         ]
         required_positions = []
         for column in relevant_columns:
@@ -224,7 +226,9 @@ def _stratified_positions(
                 replace=False,
             )
             candidate_positions = np.sort(np.concatenate((required_positions, optional_positions)))
-        candidate_metadata = metadata.iloc[candidate_positions][relevant_columns]
+        candidate_metadata = metadata.iloc[
+            candidate_positions, metadata.columns.get_indexer(relevant_columns)
+        ]
         selected_candidates = _stratified_positions(
             candidate_metadata,
             target_size,
@@ -612,7 +616,12 @@ def export_sample_spatial_payloads(
     sample_index = {}
     outputs = []
 
-    sample_values = metadata["sample_name"].astype(str).to_numpy()
+    # One grouping pass instead of scanning all spot labels once per section.
+    sample_labels = metadata["sample_name"].astype(str)
+    grouped_positions = sample_labels.groupby(sample_labels, sort=False).indices
+    strata_columns = metadata.columns.get_indexer(
+        [name for name in dict.fromkeys(["sample_name", *annotations[:1]]) if name in metadata]
+    )
     has_spatial_coordinates = "sx" in metadata and "sy" in metadata
     sx_all = (
         pd.to_numeric(metadata["sx"], errors="coerce").to_numpy(dtype=np.float32)
@@ -635,13 +644,13 @@ def export_sample_spatial_payloads(
     section_planes = (coordinate_info or {}).get("section_planes", {})
 
     for sample_name in samples:
-        all_positions = np.flatnonzero(sample_values == str(sample_name))
-        if all_positions.size == 0:
+        all_positions = grouped_positions.get(str(sample_name))
+        if all_positions is None or all_positions.size == 0:
             raise ValueError(f"No spot metadata found for configured sample: {sample_name}")
         n_original = int(all_positions.size)
         if has_spatial_coordinates and n_original > max_points:
             local_positions = _stratified_positions(
-                metadata.iloc[all_positions],
+                metadata.iloc[all_positions, strata_columns],
                 max_points,
                 annotations,
                 random_state=42,

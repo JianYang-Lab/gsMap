@@ -52,7 +52,7 @@ def test_selected_metadata_never_reads_unused_arrays(source, monkeypatch):
 
     monkeypatch.setattr(h5ad, "read_elem", guard)
     result = h5ad.read_h5ad_metadata(
-        path, obs_columns=["sample_name", "domain"], obsm_keys=["cell", None, "missing"]
+        path, obs_columns=["sample_name", "domain", "cell_id"], obsm_keys=["cell", None, "missing"]
     )
     assert result.X is None
     assert not result.isbacked
@@ -64,6 +64,45 @@ def test_selected_metadata_never_reads_unused_arrays(source, monkeypatch):
     pd.testing.assert_frame_equal(result.var, original.var)
     np.testing.assert_array_equal(result.obsm["cell"], original.obsm["cell"])
     assert "/obsm/cell" in reads
+
+
+def test_named_index_can_also_be_a_declared_column(tmp_path):
+    ids = pd.Index(["spot-1", "spot-2"], name="barcode")
+    obs = pd.DataFrame({"barcode": ids, "sample_name": ["A", "B"]}, index=ids)
+    path = tmp_path / "named_index.h5ad"
+    ad.AnnData(obs=obs).write_h5ad(path)
+    projected = h5ad.read_h5ad_metadata(path, obs_columns=["barcode"])
+    pd.testing.assert_frame_equal(projected.obs, obs[["barcode"]])
+    rows = np.array([1, 0])
+    sampled, _ = h5ad.read_sampled_obs(path, ["barcode"], lambda _: rows)
+    pd.testing.assert_frame_equal(sampled, obs.iloc[rows][["sample_name", "barcode"]])
+
+
+def test_sampled_obs_does_not_decode_full_index(tmp_path, monkeypatch):
+    n = 8192
+    obs = pd.DataFrame(
+        {
+            "sample_name": pd.Categorical(["001", "002"] * (n // 2)),
+            "domain": pd.Categorical(["01", "NA", None, "脑"] * (n // 4)),
+            "label": [f"zone-{i}" for i in range(n)],
+        },
+        index=pd.Index([f"点-{i}" for i in range(n)], name="barcode"),
+    )
+    path = tmp_path / "sampled.h5ad"
+    ad.AnnData(obs=obs).write_h5ad(path)
+    read_elem = h5ad.read_elem
+
+    def guard(node):
+        assert node.name not in {"/obs", "/obs/barcode", "/obs/label"}
+        return read_elem(node)
+
+    monkeypatch.setattr(h5ad, "read_elem", guard)
+    rows = np.random.default_rng(71).choice(n, size=575, replace=False)
+    sampled, actual_rows = h5ad.read_sampled_obs(
+        path, ["domain", "label", "absent", "barcode"], lambda _: rows
+    )
+    np.testing.assert_array_equal(actual_rows, rows)
+    pd.testing.assert_frame_equal(sampled, obs.iloc[rows])
 
 
 def test_metadata_wrapper_can_keep_uns_and_varm_without_obsm(source):
@@ -187,6 +226,41 @@ def test_diagnostic_marker_read_preserves_wrapper_order(tmp_path, layout, monkey
     matrix._mmap.close()
 
 
+def test_projected_diagnostic_genes_preserve_marker_order_and_bound_memory(tmp_path, monkeypatch):
+    from gsMap.report import report_data as rd
+
+    matrix = np.memmap(tmp_path / "markers.dat", mode="w+", dtype=np.float16, shape=(4101, 1024))
+    matrix[:] = 0
+    matrix[:, 10] = np.arange(len(matrix)) % 313
+    matrix[:, -1] = np.arange(len(matrix)) % 7
+    matrix.flush()
+    source = ad.AnnData(
+        X=matrix,
+        obs=pd.DataFrame(index=[f"spot-{i}" for i in reversed(range(len(matrix)))]),
+        var=pd.DataFrame(index=[f"g-{i}" for i in range(matrix.shape[1])]),
+    )
+    genes = ["g-1023", "g-10"]
+    project = rd._project_diagnostic_markers
+    assert project(source, genes, 8, len(matrix)) is source
+    monkeypatch.setattr(rd, "_DIAGNOSTIC_STREAM_MIN_BYTES", 1)
+    assert project(source, genes, 8, 100) is source
+    assert project(source, genes, 2, len(matrix)) is source
+    assert project(source, ["not in panel"], 8, len(matrix)) is source
+    result = project(source, genes, 8, len(matrix))
+    assert result is not source
+    assert result.obs_names.equals(source.obs_names)
+    assert result.var_names.tolist() == genes
+    np.testing.assert_array_equal(result.X, matrix[:, [-1, 10]])
+    spots = ["spot-2", "spot-4100", "spot-0", "spot-2"]
+    np.testing.assert_array_equal(
+        _read_diagnostic_marker_values(result, spots, genes[::-1]),
+        _read_diagnostic_marker_values(source, spots, genes[::-1]),
+    )
+    monkeypatch.setattr(rd, "_DIAGNOSTIC_CACHE_BYTES", 1024)
+    assert project(source, genes, 8, len(matrix)) is source
+    matrix._mmap.close()
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -274,6 +348,14 @@ def test_umap_coordinate_cache_tracks_inputs_and_removes_stale_payloads(
         manager.report_config.latent_representation_cell = "absent"
     elif change == "removed_source":
         path.unlink()
+    if change in {"traits", "trait_values"}:
+        # Cached coordinates are independent of trait order and values.
+        monkeypatch.setattr(
+            report_data,
+            "_compute_umap_layout",
+            lambda *args: pytest.fail("Recomputed UMAP for a trait-only refresh"),
+        )
+        manager.metadata = manager.metadata.iloc[::-1]
     manager.prepare_umap_data()
     assert len(calls) == (1 if change in {"none", "missing_js"} else 2)
     if change in {"removed_embedding", "removed_source"}:
@@ -292,3 +374,143 @@ def test_umap_coordinate_cache_tracks_inputs_and_removes_stale_payloads(
         elif change == "traits":
             assert "Height" in payload
             assert "IQ" not in payload
+            np.testing.assert_allclose(payload["Height"], np.arange(8) + 1.2)
+
+
+def test_umap_early_worker_uses_only_sample_and_skips_cache_hits(tmp_path, monkeypatch):
+    from gsMap.report import report_data as rd
+
+    m = rd.ReportDataManager.__new__(rd.ReportDataManager)
+    m.report_data_dir = tmp_path
+    m.report_config = SimpleNamespace(downsampling_n_spots_umap=50_000)
+    m.ldsc_results = range(10_000)
+    m.force_re_run = False
+    data = ad.AnnData(shape=(10_000, 0), obsm={"cell": np.ones((10_000, 3))})
+    sample = data, "cell", None
+    calls = []
+    pool = SimpleNamespace(submit=lambda *args: calls.append(args))
+    monkeypatch.setattr(rd, "_available_cpu_count", lambda: 6)
+    monkeypatch.setattr(rd, "_load_umap_sample", lambda config: sample)
+    monkeypatch.setattr(
+        rd, "_diagnostic_plot_pool", lambda workers: pool if workers == 1 else None
+    )
+    assert m._start_umap() is pool
+    ((func, part, embedding_key, dest),) = calls
+    assert func is rd._calculate_umap_from_embeddings
+    assert part.X is None
+    assert part.obs.empty
+    assert list(part.obsm) == ["cell"]
+    assert (embedding_key, dest) == ("cell", "X_umap")
+    data.obsm["X_umap"] = np.ones((10_000, 2))
+    assert m._start_umap() is None
+    assert m._umap_sample is sample
+    monkeypatch.setattr(rd, "_load_umap_sample", lambda config: pytest.fail("Unexpected read"))
+    monkeypatch.setattr(rd, "_available_cpu_count", lambda: 2)
+    assert m._start_umap() is None
+    monkeypatch.setattr(rd, "_available_cpu_count", lambda: 6)
+    (tmp_path / "umap_data.csv").write_text("a")
+    (tmp_path / "umap_coordinates_manifest.json").write_text("{}")
+    assert m._start_umap() is None
+
+
+def test_prefetch_revalidates_sampled_rows_and_arrays():
+    from gsMap.report.report_data import _same_layout_inputs
+
+    data = ad.AnnData(shape=(4, 0), obsm={"cell": np.ones((4, 2), dtype=np.float32)})
+    sample = (data, "cell", None)
+    after = data.copy()
+    after.obs["current_label"] = ["a", "b", "a", "a"]
+    assert _same_layout_inputs(sample, (after, "cell", None))
+    assert not _same_layout_inputs(sample, (after[::-1].copy(), "cell", None))
+    assert not _same_layout_inputs(sample, (after, "other", None))
+    after.obsm["cell"][1, 0] = 0
+    assert not _same_layout_inputs(sample, (after, "cell", None))
+    after.obsm["cell"] = np.ones((4, 2), dtype=np.float64)
+    assert not _same_layout_inputs(sample, (after, "cell", None))
+    after.obsm["cell"] = data.obsm["cell"].copy()
+    after.obsm["X_umap"] = np.zeros((4, 2))
+    assert not _same_layout_inputs(sample, (after, "cell", None))
+
+
+def test_early_layout_is_scoped_to_pipeline_and_closed_on_ldsc_failure(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+
+    from gsMap.report import report_data as rd
+
+    src = tmp_path / "input.h5ad"
+    src.touch()
+    config = SimpleNamespace(
+        concatenated_latent_adata_path=src,
+        report_data_dir=tmp_path,
+        annotation_list=["domain"],
+        latent_representation_cell="cell",
+        latent_representation_niche="niche",
+        downsampling_n_spots_umap=50_000,
+        ldsc_compute_workers=6,
+        ldsc_gwas_workers=16,
+        ldsc_share_ld=True,
+    )
+    data = ad.AnnData(
+        shape=(20_000, 0),
+        obsm={key: np.ones((20_000, 4)) for key in ("cell", "niche")},
+    )
+    events = []
+
+    def pool(workers):
+        events.append(workers)
+        return SimpleNamespace(
+            submit=lambda *args: Future(),
+            shutdown=lambda **kwargs: events.append(kwargs),
+        )
+
+    monkeypatch.setattr(rd, "_diagnostic_plot_pool", pool)
+    monkeypatch.setattr(rd, "_load_umap_sample", lambda _: (data, "cell", "niche"))
+    monkeypatch.setattr(rd, "_available_cpu_count", lambda: 6)
+    with rd.prefetch_report_umap(config, n_traits=3):
+        assert rd._prefetched_umap.get() is None  # No spare CPU.
+    assert not events
+    monkeypatch.setattr(rd, "_available_cpu_count", lambda: 8)
+    with rd.prefetch_report_umap(config, n_traits=10):
+        assert rd._prefetched_umap.get() is None  # All CPUs needed for trait parsing.
+
+    with rd.prefetch_report_umap(config, n_traits=3, during_markers=True):
+        src.write_bytes(b"marker stage refreshed diagnostics")
+        new_data = data.copy()
+        new_data.obs["domain"] = "updated"
+        monkeypatch.setattr(rd, "_load_umap_sample", lambda _: (new_data, "cell", "niche"))
+        with rd.prefetch_report_umap(config, n_traits=3):
+            m = rd.ReportDataManager.__new__(rd.ReportDataManager)
+            m.report_data_dir = tmp_path
+            m.report_config = config
+            m.force_re_run = False
+            m.ldsc_results = range(20_000)
+            assert m._start_umap() is None
+            assert m._umap_job.sample[0] is new_data
+            assert events == [2]
+    assert events == [2, {"wait": True, "kill_workers": True}]
+    events.clear()
+
+    def failing_pipeline():
+        with rd.prefetch_report_umap(config, n_traits=3):
+            m = rd.ReportDataManager.__new__(rd.ReportDataManager)
+            m.report_data_dir = tmp_path
+            m.report_config = config
+            m.force_re_run = False
+            m.ldsc_results = range(20_000)
+            assert m._start_umap() is None  # The pipeline owns the one shared pool.
+            assert m._umap_job.active_workers() == 2
+            assert events == [2]
+            raise RuntimeError("LDSC failed")
+
+    with pytest.raises(RuntimeError, match="LDSC failed"):
+        failing_pipeline()
+    assert events == [2, {"wait": True, "kill_workers": True}]
+    assert rd._prefetched_umap.get() is None
+
+    def unreadable_sample(_):
+        raise OSError("Cannot read sample yet")
+
+    monkeypatch.setattr(rd, "_load_umap_sample", unreadable_sample)
+    with rd.prefetch_report_umap(config, n_traits=3):
+        assert rd._prefetched_umap.get() is None
+    assert len(events) == 2

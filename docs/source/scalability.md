@@ -102,7 +102,12 @@ The default CPU model uses a fused Numba backend. Its effective compute-thread
 count is capped by the requested workers, available CPU affinity, Numba's thread
 limit and the scheduler's CPU allocation when present. Reader and writer threads
 share those resources; this option is not a global thread limit for every library.
-Additional baseline annotations remain supported through the general JAX backend.
+With the standard two baseline annotations, gsMap can compute LD scores in
+small SNP tiles and reuse each tile across traits. This avoids holding a full
+SNP-by-spot batch in memory. If trait masks differ too much, the batch exceeds
+400 spots or the traits do not fit in one trait batch, gsMap uses the full
+shared product instead. Additional baseline annotations use the general JAX
+backend.
 
 ### Multiple GPUs on one node
 
@@ -158,12 +163,27 @@ config.memmap_tmp_dir = Path("/fast-ssd/gsmap")
 ```
 ````
 
-New ranks can be written to scratch first and synchronized back to the project.
-If staging cannot fit safely, gsMap falls back to project storage and logs the
-decision. Compare runtime including those copies.
+**Without an SSD**, leave this option unset. gsMap works directly in the
+project directory. On Lustre it can combine small, consecutive marker batches
+into larger writes without increasing the queue's memory budget. Spatial LDSC
+reads blocks of consecutive marker rows. Report correlations read only the
+selected rows.
 
-Shared-LD runs can stage and reuse a read-only marker cache on the selected
-disk. NumPy/memmap input uses up to four reader threads with up to eight chunks
+**With an SSD**, Quick Mode writes new ranks and marker scores locally when
+space allows and saves each completed matrix back to the project. Marker
+scoring can read the finished local ranks while they are copied back. The
+marker checkpoint is published only after the rank copy succeeds. On disks
+that support hard links, spatial LDSC and the report can reuse the local
+marker file without copying it back from the network. The last reader
+releases the temporary copy. If space is insufficient, gsMap falls back to
+project storage and logs the decision.
+
+Running full spatial LDSC separately can copy the matrix to the SSD again.
+A cell range, sample filter or report-only run can reuse a live cache but
+does not start a full copy just to read a subset. Include transfer time
+when comparing runs.
+
+For shared LD, NumPy/memmap input uses up to four reader threads with up to eight chunks
 in flight; shared HDF5/file readers use one reader. These are **marker-input
 chunks**, not a cache of LD scores for the whole dataset. Prefetching overlaps
 input preparation with computation without loading the entire matrix into RAM.
@@ -186,7 +206,7 @@ can coexist. This is a disk-size estimate, not a peak-RAM estimate.
 | Setting                        | Default                         | When to adjust                                                                                                                   |
 | ------------------------------ | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `--mkscore-batch-size`         | `0` (automatic)                 | Set a smaller explicit batch if marker-score computation runs out of memory.                                                     |
-| `--spots-per-chunk-quick-mode` | Automatic: **CPU 400, GPU 100** | Cells per compute chunk, per device. An explicit positive value overrides automatic selection.                                   |
+| `--spots-per-chunk-quick-mode` | Automatic: **CPU 400, GPU 100 or 128** | Cells per compute chunk, per device. An explicit positive value overrides automatic selection.                                   |
 | `--ldsc-read-workers`          | `10`                            | Shared-LD input prefetch uses at most four readers for NumPy/memmap input and one for shared file handles.                       |
 | `--ldsc-gwas-workers`          | `16`                            | Concurrent GWAS preparation, capped at 16 files in flight and available CPU cores. Use fewer workers to reduce temporary memory. |
 | `--ldsc-compute-workers`       | `10`                            | Requested compute threads for the default CPU model; use the cores allocated to your run.                                        |
@@ -197,7 +217,7 @@ can coexist. This is a disk-size estimate, not a peak-RAM estimate.
 
 ### How the automatic batch size is displayed
 
-The CLI help shows `auto: CPU=400, GPU=100`. Omit
+The CLI help shows `auto: CPU=400, GPU=100 or 128`. Omit
 `--spots-per-chunk-quick-mode` to use it. In Python, omit
 `spots_per_chunk_quick_mode` or set it to `None`; in a quick-mode YAML
 configuration, omit the field or use `null`.
@@ -210,7 +230,16 @@ Spatial LDSC batch size: 400 spots/chunk (auto: CPU)
 ```
 
 An explicit value such as `--spots-per-chunk-quick-mode 100` stays 100 on
-either device. With multiple GPUs, the automatic value is **100 per GPU**.
+either device. GPU batches normally contain 100 spots. For shared LD with
+one to four traits on a single 32 GiB V100, gsMap can use 128 spots if at
+least 8 GiB are free and the standard weight matrix has at most 1.5 million
+SNPs. Direct LD scores, explicit JAX regression and multi-GPU runs keep the
+100-spot GPU default.
+
+The optimized GPU regression uses mixed precision: the large reductions use
+32-bit floats, and the small jackknife systems are solved in 64-bit precision.
+Results close to a significance cutoff can differ slightly between backends.
+For reproducible comparisons, keep the backend and batch size fixed.
 
 ### Explicit smaller batches
 
@@ -234,6 +263,9 @@ config.spots_per_chunk_quick_mode = 25
 ```{note}
 Batching does not remove a cell's selected neighbors. gsMap loads its complete
 selected neighborhood before scoring, even when the rank rows are far apart.
+When a cell type spans several cache windows, both CPU and GPU runs keep
+rank rows shared with the next window. CPU runs refill the same buffer;
+GPU runs can read ahead while the current window is being scored.
 These settings change how work is scheduled, not which cells enter the analysis.
 ```
 
@@ -290,7 +322,7 @@ AMD EPYC, 1–32 physical cores, **default batch 400**.
 
 ### GPU
 
-A100, V100 and RTX 2080 Ti, 1–4 GPUs, **default batch 100 per GPU**.
+A100, V100 and RTX 2080 Ti, 1–4 GPUs, **benchmark batch 100 per GPU**.
 
 ![GPU spatial LDSC throughput: one versus four traits on 1–4 A100, V100 or RTX 2080 Ti GPUs](_static/benchmarks/gpu_trait_scaling.png)
 
@@ -445,9 +477,28 @@ trait. Use `--top-corr-genes 50` (Python: `top_corr_genes=50`) for more gene
 plots at a higher report-generation cost. This limit does not change spatial
 LDSC, enrichment results, or the complete gene-correlation tables.
 
+For a large multi-section report, gsMap can read the marker file once in
+storage order and keep just the genes needed for diagnostic plots (up to
+512 MiB). Partial rebuilds and smaller datasets read the requested sections
+directly. Both paths keep the same spots and values.
+
 The defaults display all analyzed E16.5 E1S1 spots. A lower 2D cap of 150,000
 also covers this example and reduces browser load for larger datasets. Leave
 UMAP and correlation limits unchanged unless you need more detail.
+
+On the first build, gsMap can compute cell and niche UMAPs in the background
+while preparing plots. With spare CPU cores, Quick Mode can start this work
+during shared spatial LDSC, or as early as GPU marker scoring. It checks the
+sampled embeddings before reusing a layout. For moderate-sized samples, gsMap
+reserves up to two workers for the layouts. This uses extra RAM but does
+not reduce the number of spots. The UMAP step in the log includes only the
+remaining wait and export time.
+
+When only trait names or association values change, an existing report can
+reuse its UMAP coordinates and refresh the trait columns by spot ID. Keep
+the report data directory. Changing the source H5AD, embedding keys,
+annotations or sampling limit invalidates this cache. A forced report
+rebuild bypasses the cache.
 
 ````{tab} CLI
 ```text

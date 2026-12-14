@@ -9,15 +9,27 @@ import pandas as pd
 from anndata.io import read_elem, sparse_dataset
 
 
-def _read_dataframe_columns(group, columns=None):
-    """Preserve AnnData's index and categorical/nullable column encodings."""
-    if columns is None:
+def _selected_columns(group, columns):
+    """A named index is stored next to the columns, but need not be a column."""
+    requested = dict.fromkeys(columns)
+    if not requested:
+        return ()
+    declared = group.attrs.get("column-order")
+    if declared is None:
+        return tuple(k for k in requested if k != group.attrs["_index"] and k in group)
+    available = set(declared)
+    return tuple(k for k in requested if k in available)
+
+
+def read_dataframe_columns(group, columns=None):
+    """Read the index plus requested columns, preserving AnnData's native encodings."""
+    if columns is None or "_index" not in group.attrs:
         return read_elem(group)
     index_key = group.attrs["_index"]
     index_values = read_elem(group[index_key])
     index = pd.Index(index_values, name=None if index_key == "_index" else index_key)
     return pd.DataFrame(
-        {key: read_elem(group[key]) for key in dict.fromkeys(columns) if key in group},
+        {key: read_elem(group[key]) for key in _selected_columns(group, columns)},
         index=index,
     )
 
@@ -37,7 +49,7 @@ def read_h5ad_metadata(
     raw, or pairwise matrices. The HDF5 handle is closed before returning.
     """
     with h5py.File(path, "r") as handle:
-        obs = _read_dataframe_columns(handle["obs"], obs_columns)
+        obs = read_dataframe_columns(handle["obs"], obs_columns)
         var = read_elem(handle["var"]) if include_var else pd.DataFrame(index=[])
         obsm = {
             key: read_elem(handle["obsm"][key])
@@ -47,6 +59,43 @@ def read_h5ad_metadata(
         uns = read_elem(handle["uns"]) if include_uns and "uns" in handle else {}
         varm = read_elem(handle["varm"]) if include_varm and "varm" in handle else {}
     return ad.AnnData(obs=obs, var=var, obsm=obsm, uns=uns, varm=varm)
+
+
+def read_sampled_obs(path: Path, columns, select_rows) -> tuple[pd.DataFrame, np.ndarray]:
+    """Select by section before decoding spot IDs or building a full pandas index."""
+    with h5py.File(path, "r") as handle:
+        group = handle["obs"]
+        sample_names = pd.Series(read_elem(group["sample_name"]))
+        rows = select_rows(sample_names)
+        index_key = group.attrs["_index"]
+        ordered, inverse = np.unique(rows, return_inverse=True)
+
+        def take(key):
+            node = group[key]
+            if (
+                len(rows) > 0
+                and len(rows) * 8 < len(sample_names)
+                and isinstance(node, h5py.Dataset)
+                and node.attrs.get("encoding-type") == "string-array"
+            ):
+                # HDF5 requires sorted unique indices. Bound the size of each
+                # selection; building a single large point list can be quadratic.
+                strings = node.asstr()
+                parts = [strings[ordered[i : i + 512]] for i in range(0, len(ordered), 512)]
+                return np.concatenate(parts)[inverse]
+            # Preserve categorical, nullable and other AnnData encodings.
+            return read_elem(node)[rows]
+
+        ids = pd.Index(take(index_key), name=None if index_key == "_index" else index_key)
+        values = {"sample_name": sample_names.array[rows]}
+        for key in _selected_columns(group, columns):
+            if key != "sample_name":
+                values[key] = take(key)
+    frame = pd.DataFrame(values, index=ids)
+    if len(rows) < len(sample_names):
+        for key in frame.select_dtypes(include="category"):
+            frame[key] = frame[key].cat.remove_unused_categories()
+    return frame, rows
 
 
 def read_obsm_rows(path: Path, keys, rows: np.ndarray) -> dict:

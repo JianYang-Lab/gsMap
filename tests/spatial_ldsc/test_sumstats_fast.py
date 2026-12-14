@@ -12,6 +12,20 @@ from gsMap.spatial_ldsc.data import loading
 from gsMap.spatial_ldsc.data.sumstats import read_reference_sumstats
 
 
+def test_reference_lookup_spans_arrow_chunks_and_preserves_global_null_qc(tmp_path):
+    path = tmp_path / "multi_chunk.tsv"
+    path.write_text(
+        "SNP\tN\tZ\nrs1\t1000\t2\n.\t3000\t1\n"
+        + "outside\t2000\t3\n" * 80000
+        + "rs1\t999999\t100\nNA\t999999\t80\nrs2\t1500\t6\n"
+    )
+    actual, nmax, gc = read_reference_sumstats(path, pd.Index(["rs2", "absent", "rs1"]))
+    assert actual.SNP.tolist() == ["rs2", "rs1"]
+    assert actual.Z.tolist() == [6, 2]
+    assert nmax == 3000
+    assert gc == pytest.approx(6.5 / 0.4559364)
+
+
 @pytest.mark.parametrize("suffix", [".txt", ".gz", ".bz2", ".concat.gz"])
 def test_fast_reader_preserves_first_duplicates_global_qc_and_fp32(tmp_path, suffix):
     text = (
@@ -46,7 +60,8 @@ def test_fast_reader_preserves_first_duplicates_global_qc_and_fp32(tmp_path, suf
     assert np.isnan(np.median(old.Z**2))
 
 
-def test_pruning_does_not_lower_automatic_chisq_threshold(tmp_path, monkeypatch):
+@pytest.mark.parametrize("reordered", ["none", "weights", "reference"])
+def test_pruning_does_not_lower_automatic_chisq_threshold(tmp_path, monkeypatch, reordered):
     path = tmp_path / "trait.gz"
     pd.DataFrame(
         {
@@ -60,6 +75,10 @@ def test_pruning_does_not_lower_automatic_chisq_threshold(tmp_path, monkeypatch)
     weights = pd.DataFrame({"LD_weights": [1.0, 2.0, 3.0, 4.0]}, index=reference)
     config = SimpleNamespace(chisq_max=None)
     ref = SimpleNamespace(obs_names=reference)
+    if reordered == "weights":
+        weights = weights.iloc[::-1]
+    if reordered == "reference":
+        ref.obs_names = pd.Index(["extra", "r2", "r4", "r1", "r3"])
     actual, common = loading.prepare_trait_data(config, "trait", path, baseline, weights, ref)
     monkeypatch.setattr(loading, "read_reference_sumstats", lambda *a: None)
     expected, old_common = loading.prepare_trait_data(

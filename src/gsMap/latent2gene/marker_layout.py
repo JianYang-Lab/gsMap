@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +13,10 @@ MARKER_SCORE_LAYOUT_VERSION = 2
 MARKER_ROW_MAPPING_DTYPE = np.dtype(np.int64)
 MARKER_ROW_MAPPING_DIRECTION = "marker_row_to_adata_obs"
 MARKER_ROW_LAYOUT_KIND = "sequential_permutation"
+
+# Quick Mode can retain a published scratch file for later stages. Keep the
+# producer independent of the LDSC reader and the callback local to this run.
+marker_publish_hook = ContextVar("gsmap_marker_publish_hook", default=None)
 
 
 def marker_data_path(marker_path: str | Path) -> Path:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -26,7 +27,19 @@ def prefetched_chunks(source: SpatialLDChunkSource, config) -> Iterator[tuple]:
     workers = min(4, max(1, getattr(config, "ldsc_read_workers", 4))) if parallel else 1
     depth = 2 * workers
     count = len(source.chunk_starts)
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ldsc-shared-reader") as pool:
+    with ExitStack() as stack:
+        # Read contiguous chunks into RAM with positional I/O before projecting
+        # genes. Bound scratch buffers to one per worker; close after they join.
+        if (
+            parallel
+            and isinstance(marker.X, np.memmap)
+            and source.supports_sequential_marker_windows()
+        ):
+            source.advise_sequential_marker_access()
+            stack.callback(source.close_sequential_marker_access)
+        pool = stack.enter_context(
+            ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ldsc-shared-reader")
+        )
         futures = deque()
         next_chunk = 0
         try:

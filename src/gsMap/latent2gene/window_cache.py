@@ -28,7 +28,7 @@ class RankWindowMapping:
     retained_rows: int
 
 
-@njit
+@njit(cache=True)
 def _maximal_rank_window_arrays(
     neighbor_indices: np.ndarray,
     max_cache_rows: int,
@@ -107,6 +107,19 @@ def maximal_rank_windows(
     ]
 
 
+def _dense_presence(neighbors: np.ndarray, global_rows: int) -> np.ndarray | None:
+    """Mark repeated row IDs in at most 16 MiB; fall back for sparse ID ranges."""
+    if (
+        neighbors.size < 4096
+        or neighbors.dtype.kind not in "iu"
+        or global_rows > min(2 * neighbors.size, 1 << 24)
+    ):
+        return None
+    present = np.zeros(global_rows, dtype=bool)
+    present[neighbors] = True
+    return present
+
+
 def plan_rank_windows(
     neighbor_indices: np.ndarray,
     max_cache_rows: int,
@@ -130,7 +143,12 @@ def plan_rank_windows(
         raise IndexError("Neighbor indices are outside the rank matrix")
 
     if neighbors.shape[0] <= max_cache_rows:
-        unique_rows = int(np.unique(neighbors).size)
+        present = _dense_presence(neighbors, global_rows)
+        unique_rows = (
+            int(np.count_nonzero(present))
+            if present is not None
+            else int(np.unique(neighbors).size)
+        )
         if unique_rows <= max_cache_rows:
             return [RankWindow(0, neighbors.shape[0], unique_rows)]
 
@@ -142,7 +160,23 @@ def independent_rank_window_mapping(
 ) -> RankWindowMapping:
     """Map one independent window to a compact prefix of the device cache."""
     neighbors = np.asarray(neighbor_indices)
-    unique_rows, inverse = np.unique(neighbors.reshape(-1), return_inverse=True)
+    # For densely reused row IDs, sorting the entire trace with an int64
+    # inverse permutation costs more than the rank lookup. Keep the lookup
+    # bounded (64 MiB and at most one int32 per neighbor); sparse ID ranges
+    # and small traces use NumPy's compact fallback.
+    if (
+        neighbors.size >= 4096
+        and neighbors.dtype.kind in "iu"
+        and neighbors.min() >= 0
+        and (limit := int(neighbors.max()) + 1) <= min(neighbors.size, 1 << 24)
+    ):
+        lookup = np.zeros(limit, dtype=np.int32)
+        lookup[neighbors] = 1
+        unique_rows = np.flatnonzero(lookup).astype(neighbors.dtype, copy=False)
+        lookup[unique_rows] = np.arange(unique_rows.size, dtype=np.int32)
+        inverse = lookup[neighbors]
+    else:
+        unique_rows, inverse = np.unique(neighbors.reshape(-1), return_inverse=True)
     update_slots = np.arange(unique_rows.size, dtype=np.int32)
     return RankWindowMapping(
         unique_rows=unique_rows,
@@ -168,19 +202,23 @@ class AdjacentRankWindowIndex:
     def map_window(self, neighbor_indices: np.ndarray) -> RankWindowMapping:
         """Retain intersection rows and assign free slots to newly needed rows."""
         neighbors = np.asarray(neighbor_indices)
-        unique_rows = np.unique(neighbors.reshape(-1))
+        if neighbors.size and (neighbors.min() < 0 or neighbors.max() >= self.slot_of_rank.size):
+            raise IndexError("Neighbor indices are outside the rank matrix")
+        present = _dense_presence(neighbors, self.slot_of_rank.size)
+        if present is not None:
+            unique_rows = np.flatnonzero(present).astype(neighbors.dtype, copy=False)
+        else:
+            unique_rows = np.unique(neighbors.reshape(-1))
         if unique_rows.size > self.capacity_rows:
             raise ValueError(
                 f"Window needs {unique_rows.size} rows, cache holds {self.capacity_rows}"
             )
-        if unique_rows.size and (unique_rows[0] < 0 or unique_rows[-1] >= self.slot_of_rank.size):
-            raise IndexError("Neighbor indices are outside the rank matrix")
 
         if self.previous_rows is not None:
-            leaving_rows = np.setdiff1d(
-                self.previous_rows,
-                unique_rows,
-                assume_unique=True,
+            leaving_rows = (
+                self.previous_rows[~present[self.previous_rows]]
+                if present is not None
+                else np.setdiff1d(self.previous_rows, unique_rows, assume_unique=True)
             )
             if leaving_rows.size:
                 leaving_slots = self.slot_of_rank[leaving_rows]

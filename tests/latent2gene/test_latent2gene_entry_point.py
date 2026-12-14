@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import yaml
 
-from gsMap.latent2gene.entry_point import run_latent_to_gene
+from gsMap.latent2gene.entry_point import _rank_ready_hook, run_latent_to_gene
 from gsMap.latent2gene.memmap_io import MemMapDense
 
 
@@ -96,6 +96,8 @@ def test_completed_rank_is_reused_after_marker_failure(tmp_path, monkeypatch):
             del config
             raise AssertionError("a completed rank checkpoint must be reused")
 
+    calls = []
+
     class CompletingMarkerCalculator:
         def __init__(self, config):
             del config
@@ -108,6 +110,7 @@ def test_completed_rank_is_reused_after_marker_failure(tmp_path, monkeypatch):
             mean_frac_path,
             output_path,
         ):
+            assert calls == ["ready"]
             assert Path(adata_path) == paths.concatenated_latent_adata_path
             assert Path(rank_memmap_path) == paths.rank_memmap_path
             assert Path(mean_frac_path) == paths.mean_frac_path
@@ -123,7 +126,11 @@ def test_completed_rank_is_reused_after_marker_failure(tmp_path, monkeypatch):
         CompletingMarkerCalculator,
     )
 
-    outputs = run_latent_to_gene.__wrapped__(paths)
+    token = _rank_ready_hook.set(lambda: calls.append("ready"))
+    try:
+        outputs = run_latent_to_gene.__wrapped__(paths)
+    finally:
+        _rank_ready_hook.reset(token)
 
     assert outputs["rank_memmap"] == str(paths.rank_memmap_path)
     assert outputs["marker_scores"] == str(paths.marker_scores_memmap_path)

@@ -14,10 +14,10 @@ from gsMap.config.fingerprint import warn_if_outputs_differ
 from gsMap.logging_config import logged_stage, stage_logging
 from gsMap.spatial_ldsc.data.loading import (
     FeatherAnnData,
+    _load_marker_matrix,
     generate_expected_output_filename,
     load_common_resources,
     load_common_resources_direct_ldscore,
-    load_marker_scores_memmap_format,
     log_existing_result_statistics,
 )
 from gsMap.spatial_ldsc.execution.engine import SpatialLDSCEngine
@@ -81,7 +81,10 @@ def run_spatial_ldsc_jax(config: SpatialLDSCConfig):
                 logger.info(f"Loading marker scores (format: {config.marker_score_format})...")
 
                 if config.marker_score_format == "memmap":
-                    marker_score_adata = load_marker_scores_memmap_format(config)
+                    marker_score_adata = _load_marker_matrix(
+                        config,
+                        obs_columns=["sample", "sample_name"] if config.sample_filter else [],
+                    )
 
                 elif config.marker_score_format == "feather":
                     feather_path = Path(config.marker_score_feather_path)

@@ -7,6 +7,51 @@ from numba import get_num_threads, njit, prange, set_num_threads
 from gsMap.spatial_ldsc.backends.cpu_sparse import available_cpu_count
 from gsMap.spatial_ldsc.backends.moment_design import gene_hsq, prepare_moment_design
 
+_MAX_TILE_CELLS = 400
+_TILE_ROWS = 512
+
+
+@njit(inline="always")
+def _add_rows(acc, spatial, positions, features, nbar, hsq, offset, trait, begin, end):
+    """Accumulate rows in the original order for both memory layouts."""
+    n_cells = spatial.shape[1]
+    for row in range(begin, end):
+        source_row = positions[trait, row] - offset
+        n = features[trait, 0, row]
+        b0, b1, b2 = features[trait, 1, row], features[trait, 2, row], np.float32(1)
+        y = features[trait, 3, row]
+        wld_row = features[trait, 5, row]
+        p00 = np.float32(b0 * b0)
+        p01 = np.float32(b0 * b1)
+        p02 = np.float32(b0 * b2)
+        p11 = np.float32(b1 * b1)
+        p12 = np.float32(b1 * b2)
+        p22 = np.float32(b2 * b2)
+        py0, py1, py2 = np.float32(b0 * y), np.float32(b1 * y), np.float32(b2 * y)
+        for cell in range(n_cells):
+            value = spatial[source_row, cell]
+            ld = max(np.float32(value + features[trait, 4, row]), np.float32(1))
+            c = np.float32(np.float32(hsq[trait, cell] * n) / np.float32(10000))
+            term = np.float32(np.float32(1) + np.float32(c * ld))
+            denominator = np.float32(np.float32(np.float32(2) * np.float32(term * term)) * wld_row)
+            weight = np.float32(np.float32(1) / denominator)
+            x = np.float32(np.float32(value * n) / nbar[trait])
+            wx = np.float32(x * weight)
+            acc[0, cell] += np.float32(np.float32(np.float32(x * x) * weight))
+            acc[1, cell] += np.float32(np.float32(wx * b0))
+            acc[2, cell] += np.float32(np.float32(wx * b1))
+            acc[3, cell] += np.float32(np.float32(wx * b2))
+            acc[4, cell] += np.float32(np.float32(weight * p00))
+            acc[5, cell] += np.float32(np.float32(weight * p01))
+            acc[6, cell] += np.float32(np.float32(weight * p02))
+            acc[7, cell] += np.float32(np.float32(weight * p11))
+            acc[8, cell] += np.float32(np.float32(weight * p12))
+            acc[9, cell] += np.float32(np.float32(weight * p22))
+            acc[10, cell] += np.float32(np.float32(wx * y))
+            acc[11, cell] += np.float32(np.float32(weight * py0))
+            acc[12, cell] += np.float32(np.float32(weight * py1))
+            acc[13, cell] += np.float32(np.float32(weight * py2))
+
 
 @njit(nogil=True, parallel=True, cache=True)
 def accumulate_partial(spatial, positions, lengths, features, nbar, hsq, n_blocks, partial=128):
@@ -22,44 +67,18 @@ def accumulate_partial(spatial, positions, lengths, features, nbar, hsq, n_block
             for f in range(14):
                 for c in range(n_cells):
                     acc[f, c] = np.float32(0)
-            for row in range(lo, min(lo + partial, (block + 1) * block_size)):
-                source_row = positions[trait, row]
-                n = features[trait, 0, row]
-                b0, b1, b2 = features[trait, 1, row], features[trait, 2, row], np.float32(1)
-                y = features[trait, 3, row]
-                wld_row = features[trait, 5, row]
-                p00 = np.float32(b0 * b0)
-                p01 = np.float32(b0 * b1)
-                p02 = np.float32(b0 * b2)
-                p11 = np.float32(b1 * b1)
-                p12 = np.float32(b1 * b2)
-                p22 = np.float32(b2 * b2)
-                py0, py1, py2 = np.float32(b0 * y), np.float32(b1 * y), np.float32(b2 * y)
-                for cell in range(n_cells):
-                    value = spatial[source_row, cell]
-                    ld = max(np.float32(value + features[trait, 4, row]), np.float32(1))
-                    c = np.float32(np.float32(hsq[trait, cell] * n) / np.float32(10000))
-                    term = np.float32(np.float32(1) + np.float32(c * ld))
-                    denominator = np.float32(
-                        np.float32(np.float32(2) * np.float32(term * term)) * wld_row
-                    )
-                    weight = np.float32(np.float32(1) / denominator)
-                    x = np.float32(np.float32(value * n) / nbar[trait])
-                    wx = np.float32(x * weight)
-                    acc[0, cell] += np.float32(np.float32(np.float32(x * x) * weight))
-                    acc[1, cell] += np.float32(np.float32(wx * b0))
-                    acc[2, cell] += np.float32(np.float32(wx * b1))
-                    acc[3, cell] += np.float32(np.float32(wx * b2))
-                    acc[4, cell] += np.float32(np.float32(weight * p00))
-                    acc[5, cell] += np.float32(np.float32(weight * p01))
-                    acc[6, cell] += np.float32(np.float32(weight * p02))
-                    acc[7, cell] += np.float32(np.float32(weight * p11))
-                    acc[8, cell] += np.float32(np.float32(weight * p12))
-                    acc[9, cell] += np.float32(np.float32(weight * p22))
-                    acc[10, cell] += np.float32(np.float32(wx * y))
-                    acc[11, cell] += np.float32(np.float32(weight * py0))
-                    acc[12, cell] += np.float32(np.float32(weight * py1))
-                    acc[13, cell] += np.float32(np.float32(weight * py2))
+            _add_rows(
+                acc,
+                spatial,
+                positions,
+                features,
+                nbar,
+                hsq,
+                0,
+                trait,
+                lo,
+                min(lo + partial, (block + 1) * block_size),
+            )
             for f in range(14):
                 for c in range(n_cells):
                     terms[trait, block, f, c] += np.float64(acc[f, c])
@@ -116,16 +135,120 @@ def solve_parallel(terms, nbar):
     return out
 
 
+def _plan_streaming(design, n_rows, n_blocks, workers, trait_batch, indptr=None):
+    """Give each worker whole jackknife blocks, balancing sparse and regression work."""
+    lengths = design["lengths"]
+    if n_rows < 65_536 or len(lengths) > trait_batch or n_blocks < workers:
+        return None
+    first = np.full(n_blocks, n_rows, dtype=np.int64)
+    end = np.zeros(n_blocks, dtype=np.int64)
+    for positions, size in zip(design["positions"], lengths, strict=True):
+        rows = positions[:size]
+        if np.any(rows[1:] <= rows[:-1]):
+            return None
+        block_size = size // n_blocks
+        np.minimum(first, rows[::block_size], out=first)
+        np.maximum(end, rows[block_size - 1 :: block_size].astype(np.int64) + 1, out=end)
+
+    boundaries = np.arange(workers + 1, dtype=np.int64) * n_blocks // workers
+    if indptr is not None and workers > 1:
+        # One shared sparse product plus 14 per-trait moment updates per SNP.
+        # Target the nearest block boundary to an equal share of that work.
+        edges = np.append(first, end[-1])
+        work = indptr[edges].astype(np.int64) - indptr[edges[0]]
+        work += np.arange(n_blocks + 1) * (14 * sum(lengths) // n_blocks)
+        cuts = np.searchsorted(work[:-1] + work[1:], np.linspace(0, 2 * work[-1], workers + 1))
+        if np.all(np.diff(cuts) > 0) and np.max(np.diff(work[cuts])) < np.max(
+            np.diff(work[boundaries])
+        ):
+            boundaries = cuts
+
+    first = first[boundaries[:-1]]
+    end = end[boundaries[1:] - 1]
+    # Very different trait masks could repeatedly compute the same LD rows.
+    # Prefer the full shared product for those panels or unbalanced tasks.
+    spans = end - first
+    if spans.sum() > 1.15 * n_rows or spans.max() * workers > 1.5 * n_rows:
+        return None
+    return np.column_stack((boundaries[:-1], boundaries[1:], first, end))
+
+
+@njit(nogil=True, cache=True)
+def _fill_ld_tile(indptr, indices, values, marker, tile, start, end):
+    """Keep four consecutive additions in registers without reordering them."""
+    for row in range(start, end):
+        dest = row - start
+        first, stop = indptr[row], indptr[row + 1]
+        middle = first + (stop - first) // 4 * 4
+        for c in range(marker.shape[1]):
+            tile[dest, c] = np.float32(0)
+        for j in range(first, middle, 4):
+            g0, g1, g2, g3 = indices[j], indices[j + 1], indices[j + 2], indices[j + 3]
+            w0, w1, w2, w3 = values[j], values[j + 1], values[j + 2], values[j + 3]
+            for c in range(marker.shape[1]):
+                value = tile[dest, c] + w0 * marker[g0, c]
+                value += w1 * marker[g1, c]
+                value += w2 * marker[g2, c]
+                tile[dest, c] = value + w3 * marker[g3, c]
+        for j in range(middle, stop):
+            g, w = indices[j], values[j]
+            for c in range(marker.shape[1]):
+                tile[dest, c] += w * marker[g, c]
+
+
 @njit(nogil=True, parallel=True, cache=True)
 def sparse_out(indptr, indices, values, marker, out):
-    for row in prange(len(indptr) - 1):
-        for c in range(marker.shape[1]):
-            out[row, c] = np.float32(0)
-        for entry in range(indptr[row], indptr[row + 1]):
-            g = indices[entry]
-            w = values[entry]
-            for c in range(marker.shape[1]):
-                out[row, c] += w * marker[g, c]
+    """Materialize LD once when traits cannot share a bounded tile."""
+    rows = len(indptr) - 1
+    for block in prange((rows + _TILE_ROWS - 1) // _TILE_ROWS):
+        start = block * _TILE_ROWS
+        end = min(rows, start + _TILE_ROWS)
+        _fill_ld_tile(indptr, indices, values, marker, out[start:end], start, end)
+
+
+@njit(nogil=True, parallel=True, cache=True)
+def _stream_moments(
+    indptr, indices, values, marker, positions, lengths, features, nbar, hsq, blocks, plan
+):
+    """Stream a bounded SNP tile through all traits sharing a block range."""
+    cells = marker.shape[1]
+    if cells > _MAX_TILE_CELLS:
+        raise ValueError("Marker batch exceeds the CPU tile width")
+    traits = len(lengths)
+    terms = np.zeros((traits, blocks, 14, cells), np.float64)
+    for task in prange(len(plan)):
+        left, right, first, last = plan[task]
+        cursor = np.empty(traits, np.int64)
+        for t in range(traits):
+            cursor[t] = left * (lengths[t] // blocks)
+        tile = np.empty((_TILE_ROWS, cells), np.float32)
+        # Fixed stride lets LLVM vectorize this reduction, including short tails.
+        scratch = np.zeros((traits, 14, _MAX_TILE_CELLS), np.float32)
+        for offset in range(first, last, _TILE_ROWS):
+            limit = min(offset + _TILE_ROWS, last)
+            _fill_ld_tile(indptr, indices, values, marker, tile, offset, limit)
+            for t in range(traits):
+                size = lengths[t] // blocks
+                start = cursor[t]
+                finish = start + np.searchsorted(positions[t, start : right * size], limit)
+                while start < finish:
+                    block = start // size
+                    # The reference reduces 128 consecutive float32 terms,
+                    # then adds them to float64. Tile edges must not change
+                    # where a partial sum ends, even across missing SNPs.
+                    boundary = min((block + 1) * size, start + 128 - (start % size) % 128)
+                    end = min(boundary, finish)
+                    _add_rows(
+                        scratch[t], tile, positions, features, nbar, hsq, offset, t, start, end
+                    )
+                    if end == boundary:
+                        for f in range(14):
+                            for c in range(cells):
+                                terms[t, block, f, c] += np.float64(scratch[t, f, c])
+                                scratch[t, f, c] = np.float32(0)
+                    start = end
+                cursor[t] = finish
+    return terms
 
 
 class CPUMomentRegression:
@@ -137,6 +260,9 @@ class CPUMomentRegression:
         self.n_blocks = n_blocks
         self.threads = max(1, min(threads, numba_config.NUMBA_NUM_THREADS, available_cpu_count()))
         self.trait_batch = trait_batch
+        self._tile_plan = _plan_streaming(
+            self.design, sparse.shape[0], n_blocks, self.threads, trait_batch, sparse.indptr
+        )
         self.output = None
 
     def compute(self, marker):
@@ -145,31 +271,30 @@ class CPUMomentRegression:
             raise ValueError("Marker dimensions do not match SNP-gene matrix")
         if not np.isfinite(marker).all():
             raise ValueError("Non-finite marker scores")
-        shape = (self.sparse.shape[0], marker.shape[1])
-        if self.output is None or self.output.shape != shape:
-            self.output = np.empty(shape, np.float32)
         old = get_num_threads()
         try:
             set_num_threads(self.threads)
             a = self.sparse
             p = self.design
-            sparse_out(a.indptr, a.indices, a.data, marker, self.output)
             h = gene_hsq(p, marker)
-            values = []
-            for start in range(0, len(p["lengths"]), self.trait_batch):
-                end = start + self.trait_batch
-                terms = accumulate_partial(
-                    self.output,
-                    p["positions"][start:end],
-                    p["lengths"][start:end],
-                    p["features"][start:end],
-                    p["nbar"][start:end],
-                    h[start:end],
+            if self._tile_plan is not None and marker.shape[1] <= _MAX_TILE_CELLS:
+                self.output = None
+                terms = _stream_moments(
+                    a.indptr,
+                    a.indices,
+                    a.data,
+                    marker,
+                    p["positions"],
+                    p["lengths"],
+                    p["features"],
+                    p["nbar"],
+                    h,
                     self.n_blocks,
-                    128,
+                    self._tile_plan,
                 )
-                values.append(solve_parallel(terms, p["nbar"][start:end]))
-            result = np.concatenate(values, axis=0).transpose(0, 2, 1)
+                result = solve_parallel(terms, p["nbar"]).transpose(0, 2, 1)
+            else:
+                result = self._materialized_regression(marker, h)
             if not np.isfinite(result).all() or np.any(result[:, 1] <= 0):
                 from gsMap.spatial_ldsc.backends.regression import invalid_moments_error
 
@@ -177,6 +302,28 @@ class CPUMomentRegression:
             return result
         finally:
             set_num_threads(old)
+
+    def _materialized_regression(self, marker, h):
+        a, p = self.sparse, self.design
+        shape = (a.shape[0], marker.shape[1])
+        if self.output is None or self.output.shape != shape:
+            self.output = np.empty(shape, np.float32)
+        sparse_out(a.indptr, a.indices, a.data, marker, self.output)
+        values = []
+        for start in range(0, len(p["lengths"]), self.trait_batch):
+            end = start + self.trait_batch
+            terms = accumulate_partial(
+                self.output,
+                p["positions"][start:end],
+                p["lengths"][start:end],
+                p["features"][start:end],
+                p["nbar"][start:end],
+                h[start:end],
+                self.n_blocks,
+                128,
+            )
+            values.append(solve_parallel(terms, p["nbar"][start:end]))
+        return np.concatenate(values, axis=0).transpose(0, 2, 1)
 
     def close(self):
         self.output = None

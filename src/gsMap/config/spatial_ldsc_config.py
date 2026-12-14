@@ -16,6 +16,8 @@ from gsMap.config.gwas import load_gwas_mapping, normalize_gwas_mapping
 
 logger = logging.getLogger("gsMap.config")
 
+ALIGNED_GPU_BATCH_SIZE = 128
+
 
 def resolve_spatial_ldsc_batch_size(batch_size: int | None, platform: str) -> int:
     """Resolve an automatic batch on the execution device, preserving overrides."""
@@ -125,7 +127,7 @@ class SpatialLDSCComputeConfig:
             help="Spots per spatial-LDSC compute chunk. Omit to select automatically for the "
             "execution device; an explicit value overrides both CPU and GPU defaults.",
             min=1,
-            show_default="auto: CPU=400, GPU=100",
+            show_default="auto: CPU=400, GPU=100 or 128",
         ),
     ] = None
 

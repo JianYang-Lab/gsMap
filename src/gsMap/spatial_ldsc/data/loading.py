@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import shutil
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import anndata as ad
@@ -15,7 +16,7 @@ import pyarrow.feather as feather
 import scipy.sparse as sp
 
 from gsMap.config import SpatialLDSCConfig
-from gsMap.latent2gene.marker_layout import open_marker_obs_indices
+from gsMap.latent2gene.marker_layout import marker_publish_hook, open_marker_obs_indices
 from gsMap.latent2gene.memmap_io import MemMapDense
 from gsMap.spatial_ldsc.data.sumstats import read_reference_sumstats
 from gsMap.utils.h5ad import read_h5ad_metadata
@@ -197,6 +198,7 @@ def _acquire_shared_marker_cache(
     marker_metadata: dict,
     *,
     populate: bool = True,
+    published_data: Path | None = None,
 ) -> MarkerScoreMemmapLease:
     """Acquire one immutable marker file per node/cache directory.
 
@@ -282,7 +284,7 @@ def _acquire_shared_marker_cache(
             lock_handle.close()
             return MarkerScoreMemmapLease(memmap_path)
 
-        if not populate:
+        if not populate and published_data is None:
             logger.info(
                 f"No complete marker-score scratch cache is available in {cache_dir}; "
                 f"removed invalid artifacts and will read selected rows directly from "
@@ -292,9 +294,9 @@ def _acquire_shared_marker_cache(
             lock_handle.close()
             return MarkerScoreMemmapLease(memmap_path)
 
-        free_bytes = shutil.disk_usage(cache_dir).free
+        free_bytes = shutil.disk_usage(cache_dir).free if published_data is None else None
         headroom = max(_MARKER_CACHE_MINIMUM_HEADROOM_BYTES, expected_bytes // 20)
-        if free_bytes < expected_bytes + headroom:
+        if free_bytes is not None and free_bytes < expected_bytes + headroom:
             logger.warning(
                 f"Shared marker cache {cache_dir} has {free_bytes / 1024**3:.1f} GiB free; "
                 f"requires {expected_bytes / 1024**3:.1f} GiB plus "
@@ -307,18 +309,17 @@ def _acquire_shared_marker_cache(
         partial_data = cache_dir / f".{cache_data.name}.{os.getpid()}.partial"
         partial_metadata = cache_dir / f".{cache_metadata.name}.{os.getpid()}.partial"
         try:
-            logger.info(
-                f"Populating leased marker-score scratch cache: {source_data} -> {cache_data}"
-            )
-            with (
-                source_data.open("rb") as source,
-                partial_data.open("wb") as destination,
-            ):
-                shutil.copyfileobj(
-                    source,
-                    destination,
-                    length=_MARKER_CACHE_COPY_BUFFER_BYTES,
+            if published_data is not None:
+                # The writer already fsynced this immutable file and the project
+                # checkpoint. Link within scratch before its temp dir goes away.
+                os.link(published_data, partial_data)
+                logger.info(f"Retaining published scratch markers without copying: {cache_data}")
+            else:
+                logger.info(
+                    f"Populating leased marker-score scratch cache: {source_data} -> {cache_data}"
                 )
+                with source_data.open("rb") as source, partial_data.open("wb") as destination:
+                    shutil.copyfileobj(source, destination, length=_MARKER_CACHE_COPY_BUFFER_BYTES)
             if partial_data.stat().st_size != expected_bytes:
                 raise OSError(
                     f"Shared marker cache copy has {partial_data.stat().st_size:,} bytes; "
@@ -362,6 +363,34 @@ def _acquire_shared_marker_cache(
                 pass
             lock_handle.close()
         raise
+
+
+@contextmanager
+def retain_published_markers():
+    """Keep Quick Mode's freshly written markers leased through LDSC and reporting."""
+    with ExitStack() as leases:
+
+        def retain(matrix: MemMapDense):
+            try:
+                leases.enter_context(
+                    _acquire_shared_marker_cache(
+                        matrix.original_path,
+                        matrix.tmp_dir,
+                        matrix.attrs,
+                        populate=False,
+                        published_data=matrix.data_path,
+                    )
+                )
+            except OSError as error:
+                # Publication has already succeeded. An optional optimization
+                # must not invalidate the scientific output or its row mapping.
+                logger.warning(f"Cannot retain local markers for the next stage: {error}")
+
+        token = marker_publish_hook.set(retain)
+        try:
+            yield
+        finally:
+            marker_publish_hook.reset(token)
 
 
 def acquire_marker_scores_memmap(
@@ -802,20 +831,42 @@ def prepare_trait_data(
     )
 
     # Intersect trait sumstats with common resources
-    common_snps = baseline_ld.index.intersection(sumstats.index)
+    # The Arrow reader already returns unique rows in reference order.
+    # Neither QC filter above reorders rows. The whitespace reader, however,
+    # must still intersect in reference order to preserve jackknife blocks.
+    aligned = fast is not None and baseline_ld.index.is_unique
+    if aligned:
+        # Match Index.intersection's name when the input index names differ.
+        if baseline_ld.index.name != sumstats.index.name:
+            sumstats.index.name = None
+        common_snps = sumstats.index
+    else:
+        common_snps = baseline_ld.index.intersection(sumstats.index)
     logger.info(f"Common SNPs: {len(common_snps)}")
 
     if len(common_snps) < 200000:
         logger.warning(f"WARNING: Only {len(common_snps)} common SNPs")
 
-    # Get SNP positions relative to the original snp_gene_weight_adata
-    # This is crucial for QuickMode to know which rows of the weight matrix to pick
-    snp_positions = snp_gene_weight_adata.obs_names.get_indexer(common_snps)
-
-    # Subset data
-    trait_baseline_ld = baseline_ld.loc[common_snps]
-    trait_w_ld = w_ld.loc[common_snps]
-    trait_sumstats = sumstats.loc[common_snps]
+    # Resource loaders normally align baseline and weight rows up front. Share
+    # one lookup, but only when the corresponding indices match in full, in
+    # order: the original matrix may have extra SNPs or a different order.
+    matrix_index = snp_gene_weight_adata.obs_names
+    if aligned and baseline_ld.index.equals(w_ld.index):
+        positions = baseline_ld.index.get_indexer(common_snps)
+        if (positions < 0).any():
+            raise ValueError("Reference GWAS rows are missing from the baseline LD index")
+        trait_baseline_ld = baseline_ld.iloc[positions]
+        trait_w_ld = w_ld.iloc[positions]
+        snp_positions = (
+            positions
+            if baseline_ld.index.equals(matrix_index)
+            else matrix_index.get_indexer(common_snps)
+        )
+    else:
+        trait_baseline_ld = baseline_ld.loc[common_snps]
+        trait_w_ld = w_ld.loc[common_snps]
+        snp_positions = matrix_index.get_indexer(common_snps)
+    trait_sumstats = sumstats if aligned else sumstats.loc[common_snps]
 
     # Prepare data dictionary
     data = {
@@ -850,6 +901,13 @@ def load_marker_scores_memmap_format(
     Returns:
         AnnData object with X backed by the memory map
     """
+    return _load_marker_matrix(config, populate_cache=populate_cache, obs_columns=None)
+
+
+def _load_marker_matrix(
+    config, *, obs_columns, populate_cache=True, source_adata: ad.AnnData | None = None
+) -> ad.AnnData:
+    """Read only ID/filter columns internally; retain the full public wrapper for callers."""
     memmap_path = Path(config.marker_scores_memmap_path)
     metadata_path = Path(config.concatenated_latent_adata_path)
     mode = "r"  # Read-only mode for loading
@@ -870,12 +928,23 @@ def load_marker_scores_memmap_format(
     logger.info(f"Loading metadata from {metadata_path}")
     # Backed AnnData still eagerly loads obsm, including enormous neighbor arrays.
     # The marker wrapper needs only metadata and its optional spatial coordinates.
-    src_adata = read_h5ad_metadata(
-        metadata_path,
-        obsm_keys=[getattr(config, "spatial_key", None)],
-        include_uns=True,
-        include_varm=True,
-    )
+    full_metadata = obs_columns is None
+    if source_adata is None:
+        src_adata = read_h5ad_metadata(
+            metadata_path,
+            obs_columns=obs_columns,
+            obsm_keys=[getattr(config, "spatial_key", None)] if full_metadata else (),
+            include_uns=full_metadata,
+            include_varm=full_metadata,
+        )
+    else:
+        # ID-only report wrapper. Reuse the same unpermuted index as the
+        # coordinate/PCC steps; apply the on-disk row mapping exactly once below.
+        if obs_columns != [] or source_adata.isbacked:
+            raise ValueError("Shared report metadata requires an in-memory, ID-only request")
+        src_adata = ad.AnnData(
+            obs=pd.DataFrame(index=source_adata.obs_names), var=source_adata.var
+        )
     row_order = None
     mm = None
     marker_lease = None
@@ -886,6 +955,15 @@ def load_marker_scores_memmap_format(
                 f"Marker score shape {tuple(marker_metadata['shape'])} does not match "
                 f"AnnData shape {shape}"
             )
+
+        # Short LDSC runs should not stage a whole atlas for a handful of
+        # rows. Still attach to a local copy held by Quick Mode or a peer.
+        if not full_metadata:
+            bounds = getattr(config, "cell_indices_range", None)
+            if getattr(config, "sample_filter", None) or (
+                bounds is not None and (bounds[0] > 0 or bounds[1] < shape[0])
+            ):
+                populate_cache = False
 
         marker_lease = acquire_marker_scores_memmap(
             config,

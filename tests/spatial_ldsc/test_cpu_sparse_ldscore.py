@@ -108,12 +108,12 @@ def test_thread_budget_never_exceeds_explicit_job_or_affinity(monkeypatch):
     from gsMap.spatial_ldsc.backends import cpu_sparse
 
     monkeypatch.setattr(cpu_sparse.numba_config, "NUMBA_NUM_THREADS", 128)
-    monkeypatch.setattr(cpu_sparse.os, "sched_getaffinity", lambda _: set(range(64)))
+    monkeypatch.setattr("os.sched_getaffinity", lambda _: set(range(64)))
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "15")
     backend = CPUSparseLDScore(sparse.eye(3, dtype=np.float32, format="csr"))
     assert backend.configure_threads(120) == 15
     assert backend.configure_threads(4) == 4
-    monkeypatch.setattr(cpu_sparse.os, "sched_getaffinity", lambda _: set(range(2)))
+    monkeypatch.setattr("os.sched_getaffinity", lambda _: set(range(2)))
     assert backend.configure_threads(120) == 2
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "invalid")
     assert backend.configure_threads(120) == 2
@@ -125,13 +125,13 @@ def test_thread_budget_falls_back_when_affinity_query_fails(monkeypatch):
     def unavailable(_pid):
         raise OSError("Affinity is unavailable")
 
-    monkeypatch.setattr(cpu_sparse.os, "sched_getaffinity", unavailable)
-    monkeypatch.setattr(cpu_sparse.os, "cpu_count", lambda: 64)
+    monkeypatch.setattr("os.sched_getaffinity", unavailable)
+    monkeypatch.setattr("os.cpu_count", lambda: 64)
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "15")
     assert cpu_sparse.available_cpu_count() == 15
     monkeypatch.setenv("SLURM_CPUS_PER_TASK", "invalid")
     assert cpu_sparse.available_cpu_count() == 64
-    monkeypatch.setattr(cpu_sparse.os, "cpu_count", lambda: None)
+    monkeypatch.setattr("os.cpu_count", lambda: None)
     assert cpu_sparse.available_cpu_count() == 1
 
 

@@ -25,6 +25,24 @@ def test_spatial_ldsc_batch_default(config_type):
     assert config_fields["spots_per_chunk_quick_mode"].default is None
 
 
+def test_aligned_batch_checks_memory_and_single_gpu(monkeypatch):
+    import torch
+
+    from gsMap.spatial_ldsc.execution.engine import _use_aligned_gpu_batch
+
+    config = SimpleNamespace(ldsc_share_ld=True, sumstats_config_dict={"IQ": "iq"})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device: "Tesla V100-SXM2-32GB")
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (9 << 30, 32 << 30))
+    assert _use_aligned_gpu_batch(config, 1_200_000)
+    assert not _use_aligned_gpu_batch(config, 2_000_000)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (7 << 30, 32 << 30))
+    assert not _use_aligned_gpu_batch(config, 1_200_000)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: pytest.fail("Unexpected CUDA probe"))
+    config.ldsc_num_gpus = 2
+    assert not _use_aligned_gpu_batch(config, 1_200_000)
+
+
 def test_python_batch_override():
     assert SpatialLDSCComputeConfig().spots_per_chunk_quick_mode is None
     assert SpatialLDSCComputeConfig(spots_per_chunk_quick_mode=50).spots_per_chunk_quick_mode == 50
@@ -36,7 +54,7 @@ def test_cli_batch_default_and_override(command_name):
     parameter = next(p for p in command.params if p.name == "spots_per_chunk_quick_mode")
     with click.Context(command) as context:
         assert parameter.get_default(context) is None
-        assert parameter.show_default == "auto: CPU=400, GPU=100"
+        assert parameter.show_default == "auto: CPU=400, GPU=100 or 128"
         assert parameter.process_value(context, "50") == 50
         assert parameter.process_value(context, "100") == 100
         assert parameter.process_value(context, "400") == 400
@@ -50,7 +68,7 @@ def test_cli_help_displays_device_dependent_default(command_name):
     result = CliRunner().invoke(app, [command_name, "--help"], env={"COLUMNS": "240"})
     assert result.exit_code == 0
     assert "--spots-per-chunk-quick-mode" in result.output
-    assert "auto: CPU=400, GPU=100" in result.output
+    assert "auto: CPU=400, GPU=100 or 128" in result.output
 
 
 @pytest.mark.parametrize(("platform", "expected"), [("cpu", 400), ("gpu", 100), ("tpu", 100)])

@@ -41,6 +41,7 @@ from gsMap.config import LatentToGeneConfig
 from gsMap.config.latent2gene_config import ExpressionDataType, validate_expression_contract
 from gsMap.logging_config import is_interactive_output
 from gsMap.utils.expression_qc import expression_row_metrics, h5_expression_row_metrics
+from gsMap.utils.h5ad import read_dataframe_columns
 
 from .memmap_io import MemMapDense
 
@@ -154,7 +155,7 @@ def _build_log_rank_lookup(n_genes: int) -> tuple[np.ndarray, np.ndarray]:
     return log_rank_float32, log_rank_float16_bits
 
 
-@njit
+@njit(cache=True)
 def _all_finite(values: np.ndarray) -> bool:
     for value in values:
         if not np.isfinite(value):
@@ -162,7 +163,6 @@ def _all_finite(values: np.ndarray) -> bool:
     return True
 
 
-@njit(parallel=True)
 def _sparse_log_rank_bits(
     indptr: np.ndarray,
     indices: np.ndarray,
@@ -171,9 +171,18 @@ def _sparse_log_rank_bits(
     log_rank_float32: np.ndarray,
     log_rank_float16_bits: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Resolve thread-local workspace dimensions outside the cached kernel."""
+    return _rank_sparse_rows(
+        indptr, indices, data, n_genes, log_rank_float32, log_rank_float16_bits, get_num_threads()
+    )
+
+
+@njit(parallel=True, cache=True)
+def _rank_sparse_rows(
+    indptr, indices, data, n_genes, log_rank_float32, log_rank_float16_bits, n_threads
+):
     """Exactly rank sparse rows while directly encoding float16 output bits."""
     n_rows = indptr.size - 1
-    n_threads = get_num_threads()
     output = np.empty((n_rows, n_genes), dtype=np.uint16)
     thread_sums = np.zeros((n_threads, n_genes), dtype=np.float32)
     thread_fractions = np.zeros((n_threads, n_genes), dtype=np.int32)
@@ -344,7 +353,7 @@ class _RankInputRequest:
     sample_name: str
     h5ad_path: Path
     slice_id: int
-    keep_mask: pd.Series
+    keep_mask: pd.Series | np.ndarray
     data_layer: str
     expected_var_names: tuple[str, ...] | None = None
 
@@ -458,7 +467,7 @@ def _read_rank_input(request: _RankInputRequest) -> _RankInput:
     metadata_started_at = time.perf_counter()
     with h5py.File(request.h5ad_path, "r") as handle:
         obs = read_elem(handle["obs"])
-        var_names = read_elem(handle["var"]).index.astype(str).tolist()
+        var_names = read_dataframe_columns(handle["var"], ()).index.astype(str).tolist()
         metadata_read_seconds = time.perf_counter() - metadata_started_at
 
         matrix_started_at = time.perf_counter()
@@ -760,14 +769,17 @@ def rank_data_jax(
 class RankCalculator:
     """Calculate gene expression ranks and create concatenated latent representations"""
 
-    def __init__(self, config: LatentToGeneConfig):
+    def __init__(self, config: LatentToGeneConfig, *, overlap_rank_copy: bool = False):
         """
         Initialize RankCalculator with configuration
 
         Args:
             config: LatentToGeneConfig object with all necessary parameters
+            overlap_rank_copy: Return a sealed scratch handle to the marker stage
+                before the project-side checkpoint is fully copied.
         """
         self.config = config
+        self.overlap_rank_copy = overlap_rank_copy
         self.latent_dir = Path(config.latent_dir)
         self.output_dir = Path(config.latent2gene_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -876,8 +888,10 @@ class RankCalculator:
         for sample_name, h5ad_path in sample_h5ad_dict.items():
             # Apply same filtering logic as in main loop
             with h5py.File(h5ad_path, "r") as f:
-                adata_temp_obs = read_elem(f["obs"])
-                current_var_names = tuple(read_elem(f["var"]).index.astype(str).tolist())
+                # QC needs one annotation, not every per-cell and per-gene column.
+                columns = (annotation_key,) if annotation_key is not None else ()
+                adata_temp_obs = read_dataframe_columns(f["obs"], columns)
+                current_var_names = tuple(read_dataframe_columns(f["var"], ()).index.astype(str))
                 if expected_var_names is None:
                     _gene_column_order(
                         current_var_names,
@@ -913,7 +927,7 @@ class RankCalculator:
                         )
 
                 # Apply unified filtering function
-                filtered_obs, stats, keep_mask = filter_cells(
+                _, stats, keep_mask = filter_cells(
                     adata_temp_obs,
                     X=None,
                     annotation_key=annotation_key,
@@ -922,8 +936,9 @@ class RankCalculator:
                     precomputed_gene_counts=n_genes_per_cell,
                 )
 
-                # Store the indices of cells to keep for this sample
-                sample_keep_indices[sample_name] = keep_mask
+                # The next pass filters positionally. Don't retain millions of
+                # string index labels through all remaining sections.
+                sample_keep_indices[sample_name] = keep_mask.to_numpy(dtype=bool)
 
                 total_cells_expected += stats["final_cells"]
 
@@ -1163,8 +1178,9 @@ class RankCalculator:
                     adata_list.append(minimal_adata)
                     n_total_cells += n_cells
 
+                    # Release sparse buffers by reference count. A full heap
+                    # collection here would stop the overlapping input reader.
                     del rank_input, X, minimal_adata
-                    gc.collect()
 
             hidden_input_seconds = max(0.0, cumulative_input_seconds - exposed_input_wait_seconds)
             hidden_input_fraction = (
@@ -1264,20 +1280,23 @@ class RankCalculator:
                 f"{total_cells_expected:,} cells passed filtering; refusing to publish it"
             )
         publish_started_at = time.perf_counter()
-        rank_memmap.publish()
+        asynchronous = self.overlap_rank_copy and rank_memmap.using_tmp
+        rank_memmap.publish(overlap_copy=asynchronous)
         publish_seconds = time.perf_counter() - publish_started_at
         rank_output_bytes = total_cells_expected * n_genes * np.dtype(np.float16).itemsize
-        publish_mib_per_second = (
-            rank_output_bytes / _MIB / publish_seconds if publish_seconds > 0 else 0.0
-        )
+        # Direct writes already ran while ranking; a background copy may not
+        # even have started yet. The publish call does not time the transfer.
+        if asynchronous:
+            logger.info(f"Copying rank checkpoint to {rank_memmap_path} alongside marker scoring")
+            copy_status = "scheduled"
+        else:
+            logger.info(f"Published rank matrix to {rank_memmap_path}")
+            copy_status = "completed" if rank_memmap.using_tmp else "not needed"
+        logger.info(f"Marker scoring will read {rank_memmap.data_path}")
         logger.info(
-            f"Published rank matrix to {rank_memmap_path}; "
-            f"marker scoring will read {rank_memmap.data_path}"
-        )
-        logger.info(
-            f"Rank output finalization: {rank_output_bytes / 1024**3:.2f} GiB in "
-            f"{publish_seconds:.2f}s ({publish_mib_per_second:,.0f} MiB/s); "
-            f"scratch_used={rank_memmap.using_tmp}"
+            f"Rank output finalization: matrix={rank_output_bytes / 1024**3:.2f} GiB; "
+            f"publish_call={publish_seconds:.2f}s; scratch_used={rank_memmap.using_tmp}; "
+            f"project_copy={copy_status}"
         )
 
         # Final completion message

@@ -49,6 +49,36 @@ def test_uniform_backend_values_and_tail(mode):
         backend.compute(marker=marker)
 
 
+@pytest.mark.parametrize(
+    ("override", "widths", "expected"),
+    [
+        (None, [128, 28], [128, 128]),
+        (128, [128, 28], [128, 28]),
+        (None, [28], [28]),
+        (None, [100, 1], [100, 1]),
+        (None, [128, 1], [128, 128]),
+    ],
+)
+def test_gpu_tail_preserves_real_columns(monkeypatch, override, widths, expected):
+    submitted = []
+
+    def compute(marker):
+        submitted.append(marker.shape[1])
+        return [marker[None, ...]], []
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    config = SimpleNamespace(spots_per_chunk_quick_mode=override)
+    moments = SimpleNamespace(compute=compute, close=lambda: None)
+    with SharedRegressionBackend(
+        config, None, [], 0, moment_selector=lambda *args: moments
+    ) as backend:
+        for width in widths:
+            marker = np.arange(1, 2 * width + 1, dtype=np.float32).reshape(2, width)
+            result = backend.compute(marker=marker).to_host()
+            np.testing.assert_array_equal(result, marker[None, ...])
+    assert submitted == expected
+
+
 def test_result_batch_holds_producer_owners():
     class Owner:
         pass

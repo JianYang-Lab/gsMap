@@ -25,6 +25,14 @@ def test_plan_switches_to_capacity_maximal_windows_for_large_type():
     assert [(window.start, window.end) for window in windows] == [(0, 2), (2, 4)]
 
 
+def test_single_window_count_matches_sparse_row_id_fallback():
+    neighbors = (np.arange(6000, dtype=np.int32) % 31).reshape(120, 50)
+    dense = plan_rank_windows(neighbors, max_cache_rows=120, global_rows=120)
+    sparse = plan_rank_windows(neighbors, max_cache_rows=120, global_rows=2**28)
+    assert dense == sparse
+    assert dense[0].unique_rows == 31
+
+
 def test_plan_rejects_non_integer_neighbor_indices():
     with pytest.raises(TypeError, match="must be integers"):
         plan_rank_windows(
@@ -70,6 +78,36 @@ def test_independent_window_mapping_reconstructs_rank_rows():
 
     assert np.array_equal(cache[mapping.local_neighbor_indices], ranks[neighbors])
     assert mapping.retained_rows == 0
+
+
+@pytest.mark.parametrize("stride", [1, 100_000])
+def test_large_rank_mapping_preserves_sorted_order_and_exact_inverse(stride):
+    neighbors = np.random.default_rng(4).integers(0, 400, size=(128, 105), dtype=np.int32)
+    neighbors *= stride
+    expected_rows, expected_inverse = np.unique(neighbors.ravel(), return_inverse=True)
+    mapping = independent_rank_window_mapping(neighbors)
+    np.testing.assert_array_equal(mapping.rows_to_read, expected_rows)
+    np.testing.assert_array_equal(
+        mapping.local_neighbor_indices, expected_inverse.reshape(neighbors.shape)
+    )
+    assert mapping.local_neighbor_indices.dtype == np.int32
+
+
+def test_dense_mapping_matches_sparse_windows_and_keeps_slots_after_invalid_input():
+    index = AdjacentRankWindowIndex(capacity_rows=128, global_rows=300)
+    slots = np.full(128, -1)
+    previous = np.array([], dtype=np.int32)
+    for repeat, start in [(1, 0), (64, 30), (64, 70), (1, 80), (64, 80)]:
+        data = np.tile(np.arange(start, start + 120, dtype=np.int32), (repeat, 1))
+        result = index.map_window(data)
+        slots[result.update_slots] = result.rows_to_read
+        np.testing.assert_array_equal(slots[result.local_neighbor_indices], data)
+        np.testing.assert_array_equal(result.rows_to_read, np.setdiff1d(data, previous))
+        previous = np.unique(data)
+        if repeat == 64:
+            for bad in [-1, 300]:
+                with pytest.raises(IndexError):
+                    index.map_window(np.full_like(data, bad))
 
 
 def test_adjacent_mapping_retains_shared_rows_and_reconstructs_both_windows():

@@ -73,21 +73,23 @@ def read_reference_sumstats(path, reference_snps):
         logger.debug("Tabular GWAS fast path unavailable for %s: %s", path, error)
         return None
     original_rows = len(table)
-    # Stable first occurrence, including null SNP identifiers, just as pandas
-    # drop_duplicates('SNP'). No Python set of every input SNP is constructed.
-    first = pc.index_in(table["SNP"], value_set=table["SNP"])
-    keep = pc.equal(first, pa.array(np.arange(original_rows, dtype=np.int32)))
-    table = table.filter(keep)
-    del first, keep
+    # Build the large GWAS ID hash table once. The first part of the lookup
+    # identifies first occurrences for whole-file QC; the tail maps reference
+    # IDs directly to those same original rows, without filtering the table.
+    reference = reference_snps.drop_duplicates()
+    snps = table["SNP"]
+    queries = pa.chunked_array([*snps.chunks, pa.array(reference, type=pa.string())])
+    lookup = pc.index_in(queries, value_set=snps)
+    first = lookup.slice(0, original_rows).to_numpy()
+    keep = first == np.arange(original_rows, dtype=np.int32)
+    positions = pc.fill_null(lookup.slice(original_rows), -1).to_numpy()
+    del first, lookup, queries
     n = table["N"].to_numpy().astype(np.float32)
     z = table["Z"].to_numpy().astype(np.float32)
-    n_max = pd.Series(n, copy=False).max()
-    lambda_gc = np.median(z**2) / 0.4559364 if len(z) else np.float32(np.nan)
-    # Look up in reference order and reuse its existing Python SNP strings,
-    # rather than decoding a million new strings per trait with to_pandas().
-    reference = reference_snps.drop_duplicates()
-    positions = pc.index_in(pa.array(reference, type=pa.string()), value_set=table["SNP"])
-    positions = pc.fill_null(positions, -1).to_numpy()
+    unique_rows = int(keep.sum())
+    qc_n, qc_z = (n, z) if unique_rows == original_rows else (n[keep], z[keep])
+    n_max = pd.Series(qc_n, copy=False).max()
+    lambda_gc = np.median(qc_z**2) / 0.4559364 if unique_rows else np.float32(np.nan)
     present = positions >= 0
     selected = positions[present]
     columns = {"SNP": reference[present], "N": n[selected], "Z": z[selected]}
@@ -95,7 +97,7 @@ def read_reference_sumstats(path, reference_snps):
     logger.info(
         "Read %d GWAS rows (%d unique); materialized %d reference SNPs via Arrow",
         original_rows,
-        len(table),
+        unique_rows,
         len(frame),
     )
     return frame, n_max, lambda_gc

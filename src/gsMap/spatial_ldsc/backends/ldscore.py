@@ -63,9 +63,8 @@ class LDScoreBackend(ABC):
 class TorchLDScoreBackend(LDScoreBackend):
     """PyTorch CSR backend.
 
-    This is the preferred GPU path for gsMap GPU installs because PyTorch is
-    already required and the benchmarked sparse CSR kernel is the fastest path
-    for the production LD-score chunk shape.
+    Use PyTorch's sparse multiplication by default. The shared regression
+    backend may supply a specialized kernel for compatible CSR panels.
     """
 
     name = "torch"
@@ -82,11 +81,19 @@ class TorchLDScoreBackend(LDScoreBackend):
         self._last_output = None
         start_time = time.time()
         try:
+            # Keep SciPy's compact index width for ordinary CSR panels. Both
+            # arrays must have the same signed dtype; never narrow a large CSR.
+            index_dtype = (
+                np.int32
+                if sparse_weight.indptr.dtype == sparse_weight.indices.dtype == np.int32
+                and max(*sparse_weight.shape, sparse_weight.nnz) <= np.iinfo(np.int32).max
+                else np.int64
+            )
             crow = torch.as_tensor(
-                sparse_weight.indptr.astype(np.int64, copy=False), device=self.device
+                sparse_weight.indptr.astype(index_dtype, copy=False), device=self.device
             )
             col = torch.as_tensor(
-                sparse_weight.indices.astype(np.int64, copy=False), device=self.device
+                sparse_weight.indices.astype(index_dtype, copy=False), device=self.device
             )
             values = torch.as_tensor(
                 sparse_weight.data.astype(np.float32, copy=False), device=self.device
@@ -113,7 +120,7 @@ class TorchLDScoreBackend(LDScoreBackend):
         ldscore_gpu, _ = self.compute_torch(marker_score_chunk)
         return jax.dlpack.from_dlpack(ldscore_gpu)
 
-    def compute_torch(self, marker_score_chunk: np.ndarray):
+    def compute_torch(self, marker_score_chunk: np.ndarray, *, csr_kernel=None):
         """Return fresh LD and marker tensors for same-stream fused consumers."""
         marker_score_gpu = self.torch.as_tensor(
             marker_score_chunk,
@@ -129,9 +136,13 @@ class TorchLDScoreBackend(LDScoreBackend):
             dtype=self.torch.float32,
             device=self.device,
         )
-        self.torch.addmm(
-            ldscore_gpu, self.sparse_weight, marker_score_gpu, beta=0, out=ldscore_gpu
-        )
+        if csr_kernel is None:
+            self.torch.addmm(
+                ldscore_gpu, self.sparse_weight, marker_score_gpu, beta=0, out=ldscore_gpu
+            )
+        else:
+            marker_score_gpu = marker_score_gpu.contiguous()
+            csr_kernel(self.sparse_weight, marker_score_gpu, ldscore_gpu)
         # The DLPack object protocol passes JAX's consumer stream to PyTorch,
         # which inserts an event dependency on its producer stream. A device-
         # wide barrier here needlessly waits for the previous JAX regression.
