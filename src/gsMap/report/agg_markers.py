@@ -56,7 +56,10 @@ class _ScatterRenderer:
 
     def draw_path_collection(self, *args, **kwargs):
         renderer, cache = self.renderer, self.cache
-        if len(args) != 13 or kwargs:
+        # Matplotlib 3.11 passes hatchcolors even for solid circles and
+        # probes the renderer with an empty path list before the real draw.
+        # Hatch colors have no effect without a hatch pattern.
+        if len(args) != 13 or kwargs.keys() - {"hatchcolors"} or args[0].get_hatch():
             return renderer.draw_path_collection(*args, **kwargs)
         gc, master, paths, scales, points, transform, colors, edges, *options = args
         clip = gc.get_clip_rectangle()
@@ -71,7 +74,7 @@ class _ScatterRenderer:
             or not transform.is_affine
             or not isinstance(master, IdentityTransform)
         ):
-            return renderer.draw_path_collection(*args)
+            return renderer.draw_path_collection(*args, **kwargs)
         frame = np.asarray(renderer.buffer_rgba())
         # Colorbar tick labels can widen the PNG without moving the axes.
         # Only the locations inside the clip rectangle affect coverage.
