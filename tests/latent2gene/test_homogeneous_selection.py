@@ -41,12 +41,34 @@ def test_streamed_connectivity_keeps_full_section_pools(monkeypatch, per_slice):
     )
     monkeypatch.setattr(connectivity, "jax", SimpleNamespace(default_backend=lambda: "cpu"))
     expected = builder._build_spatial_connectivity(**data)
-    # Force 3 query rows per block, a short tail and coalesced adjacent slots.
-    monkeypatch.setattr(connectivity, "_CANDIDATE_BYTES", 3 * 7 * 4)
+    # Force two buffers of 3 rows each, a short tail and coalesced adjacent slots.
+    monkeypatch.setattr(connectivity, "available_cpu_count", lambda: 4)
+    monkeypatch.setattr(connectivity, "_CANDIDATE_BYTES", 2 * 3 * 7 * 4)
     monkeypatch.setattr(connectivity, "jax", SimpleNamespace(default_backend=lambda: "gpu"))
     actual = builder._build_spatial_connectivity(**data)
     for ref, result in zip(expected, actual, strict=True):
         np.testing.assert_array_equal(result, ref)
+
+
+def test_block_prefetch_propagates_search_errors_and_joins_on_close():
+    from threading import Event
+
+    finished = Event()
+
+    def blocks():
+        yield 1
+        finished.set()
+        raise ValueError("search failed")
+
+    stream = connectivity._prefetch_spatial_blocks(blocks())
+    assert next(stream) == 1
+    with pytest.raises(ValueError, match="search failed"):
+        next(stream)
+    finished.clear()
+    stream = connectivity._prefetch_spatial_blocks(blocks())
+    assert next(stream) == 1
+    stream.close()
+    assert finished.is_set()
 
 
 @pytest.mark.parametrize("selection", ["ordinal", "physical_window"])
@@ -242,6 +264,26 @@ def test_constrained_3d_selection_applies_eligibility_in_each_slice() -> None:
     np.testing.assert_array_equal(indices, [[1, 3, -1]])
     np.testing.assert_array_equal(weights, [[0.5, 0.75, 0.0]])
     np.testing.assert_array_equal(niches, [[0.0, 0.0, 0.0]])
+
+
+def test_half_precision_bonus_ties_preserve_candidate_order_and_weights() -> None:
+    # Adjacent half values differ before the soft bonus but tie afterwards.
+    # A wider top-k input must not widen the addition itself.
+    first = np.float16(0.5)
+    second = np.nextafter(first, np.float16(1))
+    query = _normalized_vectors([1.0], np.float16)
+    indices, weights, niches = _find_homogeneous_spot_dual_embedding_batch_jit(
+        query,
+        query,
+        np.array([[1, 0, -1]], dtype=np.int32),
+        _normalized_vectors([1.0, 1.0], np.float16),
+        _normalized_vectors([second, first], np.float16),
+        homogeneous_neighbors=1,
+    )
+    np.testing.assert_array_equal(indices, [[1]])
+    np.testing.assert_array_equal(weights, [[first]])
+    assert weights.dtype == np.float16
+    assert niches.dtype == np.float16
 
 
 @pytest.mark.parametrize("batch_size", [2, 8])

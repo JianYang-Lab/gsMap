@@ -14,14 +14,54 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.csv as arrow_csv
 from scipy.stats import norm
 
 if TYPE_CHECKING:
-    from typing import TextIO
+    from typing import BinaryIO
 
     from gsMap.config import SpatialLDSCConfig
 
 logger = logging.getLogger("gsMap.spatial_ldsc.result_writer")
+
+
+def _format_probabilities(values: np.ndarray) -> pa.Array:
+    # For [1e-6, 1e-4), Arrow writes fixed decimals and pandas uses scientific
+    # notation. Pandas' default CSV reader loses the last significant digits
+    # on long fixed decimals. Preserve the original spelling in this interval.
+    column = pa.array(values, from_pandas=True)
+    small = (values >= 1e-6) & (values < 1e-4)
+    if not small.any():
+        return column
+    replacement = pa.array([repr(v) for v in values[small].tolist()])
+    return pc.replace_with_mask(pc.cast(column, pa.string()), pa.array(small), replacement)
+
+
+def _result_csv(frame: pd.DataFrame, *, header: bool) -> bytes | pa.Buffer:
+    """Format bounded chunks off the GIL; never append a partial fast-path batch."""
+    if len(frame) >= 1024:
+        try:
+            columns = {
+                name: _format_probabilities(frame[name].to_numpy())
+                if name in ("p", "neg_log10_p")
+                else pa.array(frame[name], from_pandas=True)
+                for name in frame.columns
+            }
+            sink = pa.BufferOutputStream()
+            if header:
+                sink.write((",".join(frame.columns) + "\n").encode())
+            arrow_csv.write_csv(
+                pa.table(columns),
+                sink,
+                write_options=arrow_csv.WriteOptions(include_header=False, quoting_style="none"),
+            )
+            return sink.getvalue()
+        except (pa.ArrowInvalid, pa.ArrowTypeError):
+            # Names containing quotes, newlines or commas need CSV escaping.
+            pass
+    return frame.to_csv(index=False, header=header).encode()
 
 
 def result_filename(config, trait_name, n_spots, start, end) -> str:
@@ -105,7 +145,7 @@ class ResultWriter:
         )
         os.close(descriptor)
         self.temporary_path = Path(temporary_name)
-        self.handle: TextIO | None = None
+        self.handle: BinaryIO | None = None
         # Private multi-GPU shards after rank zero are headerless gzip members.
         # Completeness is independently checked using chunk and row counts.
         self.header_written = not emit_header
@@ -293,9 +333,9 @@ class ResultWriter:
         )
         if self.handle is None:
             self.handle = gzip.open(
-                self.temporary_path, mode="wt", newline="", compresslevel=self.compression_level
+                self.temporary_path, mode="wb", compresslevel=self.compression_level
             )
-        frame.to_csv(self.handle, index=False, header=not self.header_written)
+        self.handle.write(_result_csv(frame, header=not self.header_written))
         self.header_written = True
 
     def finalize(self) -> Path:

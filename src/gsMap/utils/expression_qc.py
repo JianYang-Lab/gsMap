@@ -6,14 +6,18 @@ import scipy.sparse as sp
 from anndata.io import read_elem, sparse_dataset
 
 
+def validate_expression_values(values, *, allow_negative=False):
+    """Validate before combining duplicates so a negative/invalid entry cannot disappear."""
+    if not np.isfinite(values).all():
+        raise ValueError("Expression QC requires finite expression values")
+    if not allow_negative and (values < 0).any():
+        raise ValueError("Expression QC requires finite, nonnegative expression values")
+
+
 def canonical_expression_block(matrix, *, allow_negative=False):
     """Canonicalize finite expression without counting sparse storage entries."""
     block = sp.csr_matrix(matrix, copy=True)
-    # Check before summing duplicates so a negative/invalid entry cannot disappear.
-    if not np.isfinite(block.data).all():
-        raise ValueError("Expression QC requires finite expression values")
-    if not allow_negative and (block.data < 0).any():
-        raise ValueError("Expression QC requires finite, nonnegative expression values")
+    validate_expression_values(block.data, allow_negative=allow_negative)
     block.sum_duplicates()
     block.eliminate_zeros()
     if not np.isfinite(block.data).all():

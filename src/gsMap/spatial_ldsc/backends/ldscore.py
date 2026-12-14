@@ -77,6 +77,7 @@ class TorchLDScoreBackend(LDScoreBackend):
 
         self.torch = torch
         self.device = torch.device("cuda:0")
+        self._pin_markers = True
         self.sparse_weight = None
         self._last_output = None
         start_time = time.time()
@@ -117,16 +118,36 @@ class TorchLDScoreBackend(LDScoreBackend):
         )
 
     def compute(self, marker_score_chunk: np.ndarray):
-        ldscore_gpu, _ = self.compute_torch(marker_score_chunk)
+        ldscore_gpu, _ = self.compute_torch(marker_score_chunk, asynchronous=False)
         return jax.dlpack.from_dlpack(ldscore_gpu)
 
-    def compute_torch(self, marker_score_chunk: np.ndarray, *, csr_kernel=None):
-        """Return fresh LD and marker tensors for same-stream fused consumers."""
-        marker_score_gpu = self.torch.as_tensor(
+    def _upload_marker(self, marker_score_chunk: np.ndarray, *, asynchronous: bool):
+        # Use a private pinned copy: the caller may recycle its NumPy buffer
+        # immediately. Torch tracks the copy event before reusing pinned pages.
+        # Limit staging to 16 MiB per in-flight batch, even for wide panels.
+        if asynchronous and self._pin_markers and marker_score_chunk.nbytes <= 16 << 20:
+            try:
+                pinned = self.torch.from_numpy(marker_score_chunk).pin_memory()
+            except RuntimeError as exc:
+                if not is_gpu_memory_error(exc):
+                    raise
+                self._pin_markers = False
+                logger.warning("Pinned memory unavailable; using synchronous marker transfers")
+            else:
+                return pinned.to(self.device, dtype=self.torch.float32, non_blocking=True)
+        return self.torch.as_tensor(
             marker_score_chunk,
             dtype=self.torch.float32,
             device=self.device,
         )
+
+    def compute_torch(
+        self, marker_score_chunk: np.ndarray, *, csr_kernel=None, asynchronous: bool = True
+    ):
+        """Return fresh LD and marker tensors for same-stream fused consumers."""
+        # Both cuSPARSE and the direct CSR kernel run on the upload stream.
+        # The moments queue bounds in-flight copies; the JAX entry opts out.
+        marker_score_gpu = self._upload_marker(marker_score_chunk, asynchronous=asynchronous)
         # beta=0 overwrites every output entry without reading its old value.
         # Avoid the zero-filled output allocated by the sparse.mm path. Keep a
         # fresh tensor per batch: an earlier result may still be used by JAX.

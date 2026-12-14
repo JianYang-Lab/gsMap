@@ -50,6 +50,7 @@ from .memmap_io import (
     ParallelMarkerScoreWriter,
     set_memmap_advice,
 )
+from .rank_layout import load_rank_rows
 from .row_ordering_jax import optimize_row_order_jax, optimize_spatial_row_order
 from .window_cache import (
     AdjacentRankWindowIndex,
@@ -68,6 +69,8 @@ _MAX_CELL_TYPE_RANK_CACHE_BYTES = 2 * 1024**3
 _CELL_TYPE_CACHE_READ_CHUNK_ROWS = 500
 _RANK_WINDOW_UPDATE_BUCKET_ROWS = 4096
 _MAX_SINGLE_WINDOW_PADDING_BYTES = 32 * _MIB
+_MAX_FLAT_GPU_PADDING_BYTES = 128 * _MIB
+_MIN_V100_STREAM_CELLS = 32_768
 _TARGET_CACHED_BATCH_BYTES = 128 * _MIB
 _TARGET_A100_CACHED_BATCH_BYTES = 512 * _MIB
 _TARGET_V100_HIERARCHICAL_BYTES = 320 * _MIB
@@ -104,6 +107,19 @@ def _automatic_cached_marker_batch_size(
         )
     eligible = [size for size in _MARKER_BATCH_SIZE_CHOICES if size <= unconstrained]
     return eligible[-1] if eligible else _MARKER_BATCH_SIZE_CHOICES[0]
+
+
+def _single_window_cache_rows(rows: int, capacity: int, row_bytes: int, *, flat_gpu: bool) -> int:
+    """Group similar cache shapes without reading padding from the rank file."""
+    # Flat GPU runs often have many annotations with distinct shapes. Reusing
+    # a compiled gather is cheaper than compiling each one. Do not round small
+    # groups up to 4096 rows or exceed the configured cache or padding budget.
+    if flat_gpu and rows > 2048:
+        bucket = min(4096, _MAX_FLAT_GPU_PADDING_BYTES // row_bytes)
+    else:
+        bucket = min(1024, _MAX_SINGLE_WINDOW_PADDING_BYTES // row_bytes)
+    bucket = max(1, bucket)
+    return min(capacity, (rows + bucket - 1) // bucket * bucket)
 
 
 def _marker_write_plan(
@@ -431,29 +447,60 @@ def compute_marker_scores_from_cache_jax(
     )
 
 
-def _stream_slice_stats(cache, indices, weights, minima, shape):
-    """Fuse CPU gathers and reductions instead of expanding B × slices × K × genes."""
+def _stream_slice_totals(
+    cache, indices, weights, minima, shape, *, half_products=False, flat=False
+):
+    """Fuse gathers and reductions instead of expanding B × slices × K × genes."""
     indices = indices.reshape(shape)
     weights = weights.reshape(shape)
     sums = weights.sum(axis=2, keepdims=True)
     normalized = weights / jnp.where(sums > 0, sums, 1.0)
-    valid = weights > 0
+    # Flat scoring filters the normalized weights (a tiny positive weight
+    # can round to zero); hierarchical scoring filters the raw weights.
+    valid = (normalized if flat else weights) > 0
     result_shape = (*shape[:2], cache.shape[1])
 
     def accumulate(j, state):
         total, count = state
         rows = indices[:, :, j]
         ranks = cache[rows]
-        total += normalized[:, :, j, None].astype(jnp.float32) * ranks.astype(jnp.float32)
+        weight = normalized[:, :, j, None]
+        # The V100 batched vector dot rounds each product before the FP32
+        # reduction. CPU dot instead multiplies the converted FP32 values.
+        if half_products:
+            total += (weight * ranks).astype(jnp.float32)
+        else:
+            total += weight.astype(jnp.float32) * ranks.astype(jnp.float32)
         count += valid[:, :, j, None] & (ranks != minima[rows, None])
         return total, count
 
     initial = (jnp.zeros(result_shape, jnp.float32), jnp.zeros(result_shape, jnp.int32))
     total, count = jax.lax.fori_loop(0, shape[2], accumulate, initial, unroll=True)
     n = valid.sum(axis=2, keepdims=True)
-    frac = jnp.where(n > 0, count.astype(jnp.float16) / n, 0.0)
     # Match the half-precision dot's output rounding before exponentiation.
-    return total.astype(jnp.float16), sums, frac
+    return total.astype(jnp.float16), sums, count, n
+
+
+def _stream_slice_stats(cache, indices, weights, minima, shape, *, half_products=False):
+    means, sums, count, n = _stream_slice_totals(
+        cache, indices, weights, minima, shape, half_products=half_products
+    )
+    frac = jnp.where(n > 0, count.astype(jnp.float16) / n, 0.0)
+    return means, sums, frac
+
+
+def _minimum_expression_counts(k, global_frac):
+    """First count whose rounded fraction exceeds the gene's global fraction."""
+    # Preserve the exact half-precision ratios, including ties. Comparing
+    # count > n * global_frac would change the decision at some thresholds.
+    counts = jnp.arange(k + 1, dtype=jnp.float16)
+    ratios = np.asarray(counts[None, :] / jnp.arange(1, k + 1)[:, None])
+    fractions = np.asarray(global_frac)
+    cutoffs = np.empty((k + 1, len(fractions)), dtype=np.int32)
+    cutoffs[0] = ~(0.0 > fractions)
+    for n in range(1, k + 1):
+        cutoffs[n] = np.searchsorted(ratios[n - 1, : n + 1], fractions, side="right")
+    return jax.device_put(cutoffs)
 
 
 @jit
@@ -479,22 +526,61 @@ def _cpu_score_table(global_mean):
 
 
 @partial(jit, static_argnums=(4,))
-def _slice_score_offsets(cache, indices, weights, minima, shape, global_mean, global_frac):
-    means, sums, frac = _stream_slice_stats(cache, indices, weights, minima, shape)
+def _slice_score_offsets(cache, indices, weights, minima, shape, global_mean, cutoffs):
+    means, sums, count, n = _stream_slice_totals(cache, indices, weights, minima, shape)
     # Index zero is the filtered score; delta == 0 is a real, positive score.
     offsets = (means - global_mean) * _LOG_RANK_SCALE + 1
-    return jnp.where(frac > global_frac, offsets, 0.0), sums
+    return jnp.where(count >= cutoffs[n[..., 0]], offsets, 0.0), sums
 
 
 @jit
 def _pool_table_scores(offsets, sums, table):
-    # Separate JITs keep the random lookup out of the vectorized rank reduction.
+    if offsets.shape[1] <= 17:
+        # Walk contiguous gene rows instead of materializing a score and
+        # a nanmean mask for every (cell, section, gene). Limit unrolling
+        # to small panels to bound compilation time. The score table can
+        # contain +inf (saturate after averaging), but never NaN.
+        def add_section(j, state):
+            total, count = state
+            delta = offsets[:, j, :]
+            values = jnp.take(table, delta.astype(jnp.int32), mode="clip")
+            valid = (sums[:, j] != 0) & ~jnp.isnan(delta)
+            return total + jnp.where(valid, values, 0.0), count + valid
+
+        shape = (offsets.shape[0], offsets.shape[2])
+        initial = (jnp.zeros(shape, jnp.float32), jnp.zeros(shape, jnp.int32))
+        total, count = jax.lax.fori_loop(0, offsets.shape[1], add_section, initial, unroll=True)
+        mean = total / jnp.maximum(count, 1)
+        return jnp.minimum(mean, _FLOAT16_MARKER_SCORE_MAX).astype(jnp.float16)
+
     scores = jnp.take(table, offsets.astype(jnp.int32), mode="clip")
     scores = jnp.where(jnp.isnan(offsets), jnp.nan, scores)
     return _average_slice_scores(scores, sums)
 
 
-@partial(jit, static_argnums=(3, 4, 5, 8, 10))
+@partial(jit, static_argnums=(4,))
+def _score_from_table(cache, indices, weights, minima, shape, global_mean, cutoffs, table):
+    """Submit reduction and pooling together without a Python round trip."""
+    if shape[1] == 1:
+        # A flat neighborhood has no cross-section pooling or missing-slice
+        # averaging. Keep its original positive-weight and NaN semantics.
+        means, sums, count, n = _stream_slice_totals(
+            cache, indices, weights, minima, shape, flat=True
+        )
+        delta = (means[:, 0] - global_mean) * _LOG_RANK_SCALE + 1
+        scores = jnp.take(table, delta.astype(jnp.int32), mode="clip")
+        scores = jnp.where(jnp.isnan(delta), jnp.nan, scores)
+        keep = (sums[:, 0] > 0) & (count[:, 0] >= cutoffs[n[:, 0, 0]])
+        return jnp.where(keep, jnp.minimum(scores, _FLOAT16_MARKER_SCORE_MAX), 0).astype(
+            jnp.float16
+        )
+    offsets, sums = _slice_score_offsets(
+        cache, indices, weights, minima, shape, global_mean, cutoffs
+    )
+    return _pool_table_scores(offsets, sums, table)
+
+
+@partial(jit, static_argnums=(3, 4, 5, 8, 10, 11))
 def compute_marker_scores_3d_from_cache_jax(
     rank_cache: jnp.ndarray,
     local_neighbor_indices: jnp.ndarray,
@@ -507,6 +593,7 @@ def compute_marker_scores_3d_from_cache_jax(
     no_expression_fraction: bool = False,
     rank_minima: jnp.ndarray | None = None,
     stream_neighbors: bool = False,
+    half_products: bool = False,
 ) -> jnp.ndarray:
     """Gather cached rows and calculate hierarchical 3D scores in one JIT."""
     if (
@@ -522,6 +609,7 @@ def compute_marker_scores_3d_from_cache_jax(
             weights,
             rank_minima,
             (batch_size, n_slices, num_homogeneous_per_slice),
+            half_products=half_products,
         )
         return _pool_slice_means(means, sums, frac, global_log_gmean, global_expr_frac)
     log_ranks = rank_cache[local_neighbor_indices.reshape(-1)]
@@ -663,6 +751,7 @@ class MarkerScoreCalculator:
         try:
             n_cells = adata.n_obs
             n_cells_rank = rank_memmap.shape[0]
+            self._rank_rows = load_rank_rows(adata.obs, rank_memmap.attrs)
             n_genes = rank_memmap.shape[1]
 
             logger.info(f"AnnData dimensions: {n_cells} cells × {adata.n_vars} genes")
@@ -904,13 +993,14 @@ class MarkerScoreCalculator:
         self.global_log_gmean.block_until_ready()
         self.global_expr_frac.block_until_ready()
         self._score_table = None
+        self._expression_cutoffs = None
         self.no_expression_fraction = self.config.no_expression_fraction
         self.cell_type_rank_cache_limit_bytes = _MAX_CELL_TYPE_RANK_CACHE_BYTES
         self.rank_window_prefetch = getattr(device, "platform", "cpu") != "cpu"
         self.rank_window_adjacent_retention = True
 
         self._write_group, write_queue_size = _marker_write_plan(
-            output_memmap,
+            getattr(output_memmap, "marker_mirror", None) or output_memmap,
             self.marker_batch_size,
             self.config.mkscore_write_workers,
             self.config.writer_queue_size,
@@ -973,13 +1063,16 @@ class MarkerScoreCalculator:
         )
         planning_seconds = time.perf_counter() - planning_started
         multi_window = len(windows) > 1
+        flat_gpu = (
+            not multi_window
+            and self.cross_slice_strategy is None
+            and self.global_log_gmean.device.platform == "gpu"
+        )
         cache_rows = max_cache_rows if multi_window else windows[0].unique_rows
         if not multi_window:
-            # The rank cache shape is part of the JIT key. Reuse compiled
-            # kernels across annotations without reading any extra rank rows.
-            # Bound padding even for very wide panels, and honor the hard cap.
-            bucket = max(1, min(1024, _MAX_SINGLE_WINDOW_PADDING_BYTES // row_bytes))
-            cache_rows = min(max_cache_rows, (cache_rows + bucket - 1) // bucket * bucket)
+            cache_rows = _single_window_cache_rows(
+                cache_rows, max_cache_rows, row_bytes, flat_gpu=flat_gpu
+            )
         retain_adjacent = self.rank_window_adjacent_retention and multi_window
         prefetch = self.rank_window_prefetch and multi_window
         rank_index = (
@@ -1038,6 +1131,48 @@ class MarkerScoreCalculator:
         total_update_seconds = 0.0
         compute_future_wait_seconds = 0.0
         writer_queue_wait_seconds = 0.0
+        # Only the large V100 case uses the half-rounded, unrolled kernel.
+        stream_v100 = (
+            self.cross_slice_strategy == MarkerScoreCrossSliceStrategy.HIERARCHICAL_POOL
+            and not self.no_expression_fraction
+            and self.num_homogeneous_per_slice == 21
+            and batch_size == 25
+            and self.rank_shape[1] >= 8192
+            and self.rank_dtype == neighbor_weights.dtype == np.float16
+            and "v100" in self.global_log_gmean.device.device_kind.casefold()
+        )
+
+        def compile_first_window():
+            # Compile from shape descriptors while the first window is being
+            # read. No dummy rank matrix or extra execution on the GPU.
+            spec = jax.ShapeDtypeStruct
+            neighbors_shape = (batch_size, neighbor_indices.shape[1])
+            if flat_gpu:
+                compute_marker_scores_from_cache_jax.lower(
+                    spec((cache_rows, self.rank_shape[1]), self.rank_dtype),
+                    spec(neighbors_shape, np.int32),
+                    spec(neighbors_shape, neighbor_weights.dtype),
+                    batch_size,
+                    neighbor_indices.shape[1],
+                    self.global_log_gmean,
+                    self.global_expr_frac,
+                    self.no_expression_fraction,
+                ).compile()
+                return
+            compute_marker_scores_3d_from_cache_jax.lower(
+                spec((cache_rows, self.rank_shape[1]), self.rank_dtype),
+                spec(neighbors_shape, np.int32),
+                spec(neighbors_shape, neighbor_weights.dtype),
+                batch_size,
+                self.n_slices,
+                self.num_homogeneous_per_slice,
+                self.global_log_gmean,
+                self.global_expr_frac,
+                False,
+                spec((cache_rows,), self.rank_dtype),
+                True,
+                True,
+            ).compile()
 
         def prepare_window(
             window_index: int,
@@ -1202,12 +1337,29 @@ class MarkerScoreCalculator:
             # For short tails a direct gather reduces fewer rows than the cache.
             rank_minima = None
             stream_neighbors = cache_for_window.device.platform == "cpu"
+            stream_gpu = stream_v100 and focal_cells >= _MIN_V100_STREAM_CELLS
+            flat_cpu = (
+                stream_neighbors
+                and self.cross_slice_strategy is None
+                and self.n_slices == 1
+                and neighbor_indices.shape[1] == self.num_homogeneous_per_slice <= 32
+                and cache_for_window.dtype == prepared.weights.dtype == np.float16
+                and (
+                    getattr(self, "_score_table", None) is not None
+                    or focal_cells * cache_for_window.shape[1] >= 32_000_000
+                )
+            )
             if (
-                self.cross_slice_strategy == MarkerScoreCrossSliceStrategy.HIERARCHICAL_POOL
+                (
+                    self.cross_slice_strategy == MarkerScoreCrossSliceStrategy.HIERARCHICAL_POOL
+                    or flat_cpu
+                )
                 and not self.no_expression_fraction
                 and focal_cells * neighbor_indices.shape[1] > cache_for_window.shape[0]
             ):
                 rank_minima = jnp.min(cache_for_window, axis=1)
+            if prepared.window_index == 0 and compile_future is not None:
+                compile_future.result()
 
             table = None
             if (
@@ -1222,6 +1374,10 @@ class MarkerScoreCalculator:
                     and focal_cells * self.n_slices * cache_for_window.shape[1] >= 32_000_000
                 ):
                     table = self._score_table = _cpu_score_table(self.global_log_gmean)
+                if table is not None and getattr(self, "_expression_cutoffs", None) is None:
+                    self._expression_cutoffs = _minimum_expression_counts(
+                        self.num_homogeneous_per_slice, self.global_expr_frac
+                    )
 
             def calculate_batch(
                 payload: tuple[int, int, int],
@@ -1235,16 +1391,16 @@ class MarkerScoreCalculator:
                 device_neighbors = jax.device_put(local_neighbors)
                 device_weights = jax.device_put(weights)
                 if table is not None and rank_minima is not None:
-                    offsets, sums = _slice_score_offsets(
+                    marker_scores = _score_from_table(
                         cache_for_window,
                         device_neighbors,
                         device_weights,
                         rank_minima,
                         (batch_size, self.n_slices, self.num_homogeneous_per_slice),
                         self.global_log_gmean,
-                        self.global_expr_frac,
+                        self._expression_cutoffs,
+                        table,
                     )
-                    marker_scores = _pool_table_scores(offsets, sums, table)
                 elif self.cross_slice_strategy == MarkerScoreCrossSliceStrategy.HIERARCHICAL_POOL:
                     marker_scores = compute_marker_scores_3d_from_cache_jax(
                         cache_for_window,
@@ -1257,7 +1413,8 @@ class MarkerScoreCalculator:
                         self.global_expr_frac,
                         self.no_expression_fraction,
                         rank_minima,
-                        stream_neighbors,
+                        stream_neighbors or stream_gpu,
+                        stream_gpu,
                     )
                 else:
                     marker_scores = compute_marker_scores_from_cache_jax(
@@ -1340,6 +1497,15 @@ class MarkerScoreCalculator:
                 ThreadPoolExecutor(max_workers=read_workers) as read_executor,
                 ThreadPoolExecutor(max_workers=self.compute_workers) as compute_executor,
             ):
+                compile_future = None
+                precompile_3d = (
+                    stream_v100
+                    and windows[0].end >= _MIN_V100_STREAM_CELLS
+                    and windows[0].end * neighbor_indices.shape[1] > cache_rows
+                )
+                precompile_flat = flat_gpu and n_focal_cells >= 1024
+                if (precompile_flat or precompile_3d) and not jax.config.jax_disable_jit:
+                    compile_future = compute_executor.submit(compile_first_window)
                 if prefetch:
                     with ThreadPoolExecutor(max_workers=1) as prefetch_executor:
                         current = prepare_window(0, windows[0], read_executor)
@@ -1634,6 +1800,13 @@ class MarkerScoreCalculator:
             return
 
         neighbor_indices, cell_sims, cell_indices_sorted = prepared
+        # Only the rank reader needs physical addresses. Saved neighbors and
+        # marker-row metadata always refer to the original observations.
+        if self._rank_rows is not None:
+            step = max(1, (1 << 20) // neighbor_indices.shape[1])
+            for start in range(0, len(neighbor_indices), step):
+                block = neighbor_indices[start : start + step]
+                block[:] = self._rank_rows[block]
         marker_rows = self.marker_row_writer.append(cell_indices_sorted)
         self._calculate_marker_scores_with_rank_cache(
             cell_type,
@@ -1708,6 +1881,7 @@ class MarkerScoreCalculator:
                 num_write_workers=0,
                 tmp_dir=self.config.memmap_tmp_dir,
             )
+            output_memmap.start_marker_mirror()
             self.marker_row_writer = SequentialMarkerRowWriter(output_path, n_cells)
 
             # Get cell types to process
@@ -1731,6 +1905,7 @@ class MarkerScoreCalculator:
             # processing order; the companion permutation preserves alignment
             # to the unchanged concatenated AnnData.
             for cell_type in cell_types:
+                self.writer.flush_scratch_before_search(self.marker_row_writer.cursor)
                 self._calculate_marker_scores_by_cell_type(
                     adata,
                     cell_type,

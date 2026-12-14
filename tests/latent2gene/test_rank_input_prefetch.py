@@ -20,6 +20,7 @@ from gsMap.latent2gene.rank_calculator import (
     _RankInputRequest,
     _read_rank_input,
 )
+from gsMap.latent2gene.rank_layout import RANK_ROW_KEY, load_rank_rows, rank_layout
 
 pytestmark = pytest.mark.filterwarnings("ignore:Observation names are not unique.*")
 
@@ -266,12 +267,29 @@ def test_prefetcher_propagates_loader_failure():
             next(prefetched)
 
 
+def test_rank_layout_rejects_incomplete_or_misaligned_checkpoints():
+    rows = np.array([2, 0, 1])
+    meta = {"rank_row_layout": rank_layout(rows)}
+    obs = pd.DataFrame({RANK_ROW_KEY: rows})
+    assert load_rank_rows(pd.DataFrame(), {}) is None
+    np.testing.assert_array_equal(load_rank_rows(obs, meta), rows)
+    for invalid, attrs in [(obs, {}), (pd.DataFrame(), meta), (obs.iloc[::-1], meta)]:
+        with pytest.raises(ValueError, match="rank row mapping"):
+            load_rank_rows(invalid, attrs)
+    duplicate = np.array([0, 0, 1])
+    with pytest.raises(ValueError, match="duplicate"):
+        load_rank_rows(
+            pd.DataFrame({RANK_ROW_KEY: duplicate}), {"rank_row_layout": rank_layout(duplicate)}
+        )
+
+
+@pytest.mark.parametrize("grouped", [False, True])
 @pytest.mark.parametrize(
     ("scratch", "overlap", "copy_status"),
     [(False, True, "not needed"), (True, False, "completed"), (True, True, "scheduled")],
 )
 def test_rank_calculator_runs_end_to_end_with_prefetched_inputs(
-    tmp_path, monkeypatch, scratch, overlap, copy_status
+    tmp_path, monkeypatch, scratch, overlap, copy_status, grouped
 ):
     genes = [f"g{index}" for index in range(25)]
     sample_paths = {}
@@ -295,6 +313,7 @@ def test_rank_calculator_runs_end_to_end_with_prefetched_inputs(
         )
         adata.layers["counts"] = csr_matrix(file_counts)
         adata.obsm["emb_cell"] = np.full((3, 2), sample_index + 1, dtype=np.float32)
+        adata.obsm["xy"] = np.array([[2, 2], [0, 0], [1, 1]])
         sample_path = tmp_path / f"{sample_name}.h5ad"
         adata.write_h5ad(sample_path)
         sample_paths[sample_name] = sample_path
@@ -315,6 +334,13 @@ def test_rank_calculator_runs_end_to_end_with_prefetched_inputs(
         memmap_tmp_dir=tmp_path / "scratch" if scratch else None,
     )
 
+    if grouped:
+        monkeypatch.setenv("GSMAP_EXPERIMENTAL_RANK_LAYOUT", "1")
+        config.dataset_type = "spatial2D"
+        config.spatial_key = "xy"
+        monkeypatch.setattr(rank_calculator, "_RANK_LAYOUT_MIN_BYTES", 1)
+        monkeypatch.setattr(memmap_io, "_filesystem_type", lambda path: "lustre")
+        monkeypatch.setattr(memmap_io.shutil, "which", lambda cmd: None)
     if scratch:
         # CI uses a single filesystem. Exercise both copy paths with real files.
         monkeypatch.setattr(memmap_io, "_should_use_tmp_storage", lambda *args: True)
@@ -334,6 +360,14 @@ def test_rank_calculator_runs_end_to_end_with_prefetched_inputs(
     assert "MiB/s" not in summary
 
     all_counts = np.vstack(expected_counts)
+    obs = ad.read_h5ad(config.concatenated_latent_adata_path).obs
+    _, meta = memmap_io.MemMapDense.check_complete(config.rank_memmap_path)
+    rows = load_rank_rows(obs, meta)
+    if grouped and not scratch:
+        np.testing.assert_array_equal(rows, [1, 0, 2, 4, 3, 5])
+        actual_ranks = actual_ranks[rows]
+    else:
+        assert rows is None
     expected_ranks = np.log(rankdata(all_counts, method="average", axis=1)).astype(np.float16)
     np.testing.assert_array_equal(actual_ranks, expected_ranks)
 

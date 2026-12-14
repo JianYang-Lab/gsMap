@@ -21,6 +21,59 @@ class _FakeTorchBackend:
         self.sparse_weight = sparse_weight
 
 
+def test_pinned_marker_memory_failure_falls_back_once():
+    backend = ldscore_backend.TorchLDScoreBackend.__new__(ldscore_backend.TorchLDScoreBackend)
+    backend.device = "cuda:0"
+    backend._pin_markers = True
+    attempts = []
+
+    def pin_memory():
+        attempts.append(True)
+        raise RuntimeError("CUDA out of memory")
+
+    backend.torch = SimpleNamespace(
+        float32=np.float32,
+        from_numpy=lambda _: SimpleNamespace(pin_memory=pin_memory),
+        as_tensor=lambda array, **kwargs: array,
+    )
+    marker = np.ones((4, 128), dtype=np.float32)
+    for _ in range(2):
+        assert backend._upload_marker(marker, asynchronous=True) is marker
+    assert attempts == [True]
+
+
+def test_cusparse_upload_owns_pinned_copy_and_bounds_staging():
+    backend = ldscore_backend.TorchLDScoreBackend.__new__(ldscore_backend.TorchLDScoreBackend)
+    backend.device = "cuda:0"
+    backend._pin_markers = True
+    backend.sparse_weight = SimpleNamespace(shape=(5, 2))
+    transfers = []
+
+    def pin(array):
+        private = array.copy()
+
+        def to(device, *, dtype, non_blocking):
+            transfers.append((device, dtype, non_blocking))
+            return private
+
+        return SimpleNamespace(to=to)
+
+    backend.torch = SimpleNamespace(
+        float32=np.float32,
+        from_numpy=lambda array: SimpleNamespace(pin_memory=lambda: pin(array)),
+        as_tensor=lambda array, **kwargs: array,
+        empty=lambda shape, **kwargs: np.empty(shape, np.float32),
+        addmm=lambda *args, **kwargs: None,
+    )
+    marker = np.ones((2, 128), np.float32)
+    _, uploaded = backend.compute_torch(marker)
+    marker.fill(0)
+    np.testing.assert_array_equal(uploaded, 1)
+    oversized = np.empty((1, (1 << 22) + 1), np.float32)
+    assert backend._upload_marker(oversized, asynchronous=True) is oversized
+    assert transfers == [("cuda:0", np.float32, True)]
+
+
 def test_torch_compute_uses_dlpack_object_without_device_barrier(monkeypatch):
     source = np.ones((2, 3), dtype=np.float32)
     producer_output = object()
@@ -102,6 +155,7 @@ def test_torch_dlpack_gpu_stream_dependency_and_lifetime():
     backend = ldscore_backend.TorchLDScoreBackend(weight)
     stream = torch.cuda.Stream()
     results = []
+    uploads = []
     try:
         assert backend.sparse_weight.crow_indices().dtype == torch.int32
         assert backend.sparse_weight.col_indices().dtype == torch.int32
@@ -112,8 +166,17 @@ def test_torch_dlpack_gpu_stream_dependency_and_lifetime():
                 # wait on its stream, including after _last_output is replaced.
                 torch.cuda._sleep(100_000)
                 results.append((backend.compute(marker), weight @ marker))
+                # Same-stream cuSPARSE may still be reading the pinned copy
+                # when the reader reuses its host buffer for the next batch.
+                ld, uploaded = backend.compute_torch(marker)
+                uploads.append((ld, uploaded, marker.copy()))
+                marker.fill(np.nan)
         for actual, expected in results:
             np.testing.assert_allclose(np.asarray(actual), expected, rtol=2e-6, atol=2e-6)
+        stream.synchronize()
+        for ld, uploaded, source in uploads:
+            np.testing.assert_array_equal(uploaded.cpu().numpy(), source)
+            np.testing.assert_allclose(ld.cpu().numpy(), weight @ source, rtol=2e-6, atol=2e-6)
         backend.close()
         for actual, expected in results:
             np.testing.assert_allclose(np.asarray(actual), expected, rtol=2e-6, atol=2e-6)
@@ -221,7 +284,7 @@ def test_chunk_source_can_defer_or_compute_cpu_ldscore():
 
 
 def test_chunk_source_reads_noncontiguous_sample_rows_correctly():
-    marker_scores = np.arange(15, dtype=np.float32).reshape(5, 3)
+    marker_scores = np.arange(15, dtype=np.float32).reshape(5, 3) + np.float32(2**-18)
     marker_adata = type("MarkerAdata", (), {"X": marker_scores})()
     source = SpatialLDChunkSource(
         mode="weight_matrix",
@@ -235,8 +298,10 @@ def test_chunk_source_reads_noncontiguous_sample_rows_correctly():
         snp_gene_weight_sparse=sp.eye(2, format="csr", dtype=np.float32),
     )
 
+    source.keep_half_markers = True
     deferred = source.fetch_chunk(0, defer_ldscore_to_compute=True)
 
+    assert deferred[4].dtype == np.float32
     np.testing.assert_array_equal(deferred[4], marker_scores[[0, 2, 4]][:, [0, 2]].T)
     assert list(deferred[1]) == ["cell0", "cell2", "cell4"]
     assert deferred[2:4] == (0, 5)
@@ -272,6 +337,12 @@ def test_shared_marker_prefetch_preserves_half_patterns_and_closes_reader(tmp_pa
             expected = values[lo:hi, genes].T.astype("f")
             np.testing.assert_array_equal(result.view("u4"), expected.view("u4"))
         assert source._matrix_reader is None
+        source.keep_half_markers = True
+        for _, _, lo, hi, result in prefetched_chunks(source, SimpleNamespace()):
+            assert result.flags.c_contiguous
+            assert result.dtype == np.float16
+            np.testing.assert_array_equal(result.view("u2"), values[lo:hi, genes].T.view("u2"))
+        source.keep_half_markers = False
         source.marker_score_gene_indices = slice(10, 30, 2)
         for _, _, lo, hi, result in prefetched_chunks(source, SimpleNamespace()):
             expected = values[lo:hi, 10:30:2].T.astype("f")

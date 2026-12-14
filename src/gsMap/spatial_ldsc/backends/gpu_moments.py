@@ -35,13 +35,22 @@ def _moments(
     F64: tl.constexpr,
     FAST: tl.constexpr,
     N_BLOCKS: tl.constexpr,
+    GROUPED: tl.constexpr = False,
 ):
-    tile = tl.program_id(0)
+    # Schedule neighboring cell columns over the same eight SNP tiles while
+    # their LD rows and trait features are hot. Do not change reduction order.
+    if GROUPED:
+        pid = tl.program_id(0)
+        tile = pid // (8 * (C // BC)) * 8 + pid % 8
+        column = (pid // 8) % (C // BC)
+    else:
+        tile = tl.program_id(0)
+        column = tl.program_id(1)
     trait = tl.program_id(2)
     block = tile // TILES
     subtile = tile % TILES
     r = subtile * BS + tl.arange(0, BS)
-    c = tl.program_id(1) * BC + tl.arange(0, BC)
+    c = column * BC + tl.arange(0, BC)
     width = tl.load(LENGTHS + trait) // N_BLOCKS
     s = block * width + r
     valid = r < width
@@ -181,10 +190,20 @@ class GPUMomentRegression:
         self.design = {k: torch.as_tensor(v, device=ld_backend.device) for k, v in design.items()}
 
     def compute(self, marker):
-        marker = np.ascontiguousarray(marker, dtype=np.float32)
+        marker = np.asarray(marker)
+        half = self.direct_csr and marker.dtype == np.float16
+        marker = np.ascontiguousarray(marker, dtype=np.float16 if half else np.float32)
         if marker.ndim != 2 or marker.shape[0] != self.design["q"].shape[1] or marker.shape[1] < 1:
             raise ValueError("Marker dimensions do not match SNP-gene matrix")
-        if not np.isfinite(marker).all():
+        # Avoid NumPy's scalar half-to-float conversions. With the sign
+        # stripped, infinity and NaN are the only binary16 values >= 0x7c00.
+        # Torch widens the pinned half buffer to FP32 on the GPU before use.
+        finite = (
+            np.max(marker.view(np.uint16) & 0x7FFF, initial=0) < 0x7C00
+            if half
+            else np.isfinite(marker).all()
+        )
+        if not finite:
             raise ValueError("Non-finite marker scores")
         if self.direct_csr and marker.shape[1] == ALIGNED_GPU_BATCH_SIZE:
             ld, gpu_marker = self.backend.compute_torch(marker, csr_kernel=_multiply_csr)
@@ -210,7 +229,11 @@ class GPUMomentRegression:
                 dtype=torch.float32,
                 device=self.backend.device,
             )
-            _moments[(self.n_blocks * self.tiles, triton.cdiv(cells, self.bc), end - start)](
+            tiles = self.n_blocks * self.tiles
+            columns = triton.cdiv(cells, self.bc)
+            grouped = cells == 128 and tiles % 8 == 0
+            grid = (tiles * columns, 1) if grouped else (tiles, columns)
+            _moments[(*grid, end - start)](
                 ld,
                 p["positions"][start:end],
                 p["features"][start:end],
@@ -226,6 +249,7 @@ class GPUMomentRegression:
                 False,
                 True,
                 self.n_blocks,
+                grouped,
                 num_warps=4,
                 enable_fp_fusion=True,
             )

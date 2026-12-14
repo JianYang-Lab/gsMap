@@ -4,12 +4,74 @@ import bz2
 import gzip
 from types import SimpleNamespace
 
+import anndata as ad
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
-from gsMap.spatial_ldsc.data import loading
+from gsMap.spatial_ldsc.data import loading, sumstats
 from gsMap.spatial_ldsc.data.sumstats import read_reference_sumstats
+
+
+def test_exact_utf8_lookup_with_chunk_offsets_and_hash_collisions(monkeypatch):
+    # 'ab' and 'bX' produce the same decimal hash; 'ab' is duplicated.
+    snps = pa.chunked_array(
+        [pa.array(["skip", "ab", "bX", "rs1"])[1:], pa.array(["chr1:1:A:T", "ab", "é", "0" * 130])]
+    )
+    reference = pa.chunked_array([["bX", "absent", "ab"], ["0" * 130, "é", "ab"]])
+    expected = sumstats._reference_rows(snps, reference)
+    monkeypatch.setattr(sumstats, "_MIN_FAST_LOOKUP_ROWS", 1)
+    actual = sumstats._reference_rows(snps, reference)
+    for x, y in zip(actual, expected, strict=True):
+        np.testing.assert_array_equal(x, y)
+    np.testing.assert_array_equal(actual[1], [1, -1, 0, 6, 5, 0])
+
+
+def test_packed_lookup_skips_other_tags_but_returns_first_exact_row(monkeypatch):
+    # Four rows give an eight-slot table. These two keys have identical
+    # low three bits, distinct high tags, and both occur twice.
+    snps = pa.chunked_array([["rs1", "rs9"], ["rs9", "rs1"]])
+    reference = pa.array(["rs9", "rs1", "rs1", "no-match"])
+    monkeypatch.setattr(sumstats, "_MIN_FAST_LOOKUP_ROWS", 1)
+    keep, indices = sumstats._reference_rows(snps, reference)
+    np.testing.assert_array_equal(keep, [True, True, False, False])
+    np.testing.assert_array_equal(indices, [1, 0, 0, -1])
+    # A future change in the fast lookup limit must never truncate an ID.
+    assert sumstats._lookup_utf8(np.empty(0, np.uint8), np.empty(0, np.int32), 1 << 25, 8) is None
+
+
+def test_reference_lookup_fallback_after_probe_limit(monkeypatch):
+    # IDs ending in ten identical characters all start at the same slot
+    # in a 256-slot table, exhausting the bounded probe count.
+    ids = [f"{i}0000000000" for i in range(140)]
+    snps = pa.chunked_array([ids, [ids[0]]])
+    reference = pa.array([ids[-1], ids[0], "missing"])
+    monkeypatch.setattr(sumstats, "_MIN_FAST_LOOKUP_ROWS", 1)
+    keep, indices = sumstats._reference_rows(snps, reference)
+    np.testing.assert_array_equal(indices, [139, 0, -1])
+    assert keep.sum() == 140
+    assert not keep[-1]
+
+
+def test_parallel_reference_reads_keep_snp_order_and_values(tmp_path, monkeypatch):
+    monkeypatch.setattr(loading, "available_cpu_count", lambda: 4)
+    path = tmp_path / "panel.h5ad"
+    matrix = ad.AnnData(np.arange(12).reshape(6, 2))
+    matrix.obs_names = [f"r{c}_{i}" for c in (1, 2, 10) for i in (1, 2)]
+    matrix.write_h5ad(path)
+    for c in (2, 10, 1):
+        pd.DataFrame(
+            {"CHR": c, "SNP": [f"r{c}_2", f"r{c}_1"], "BP": [2, 1], "LD": [2 * c, c]}
+        ).to_csv(tmp_path / f"weights.{c}.l2.ldscore.gz", index=False, sep="\t")
+    config = SimpleNamespace(w_ld_dir=tmp_path, ldsc_read_workers=1)
+    serial, _ = loading._read_ld_inputs(config, path)
+    config.ldsc_read_workers = 8
+    parallel, loaded = loading._read_ld_inputs(config, path)
+    pd.testing.assert_frame_equal(serial, parallel)
+    assert parallel.index.equals(matrix.obs_names)
+    np.testing.assert_array_equal(loaded.X, matrix.X)
+    np.testing.assert_array_equal(parallel.LD_weights, [1, 2, 2, 4, 10, 20])
 
 
 def test_reference_lookup_spans_arrow_chunks_and_preserves_global_null_qc(tmp_path):

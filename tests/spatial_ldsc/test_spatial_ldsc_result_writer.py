@@ -1,3 +1,4 @@
+import io
 import threading
 from types import SimpleNamespace
 
@@ -5,7 +6,33 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from gsMap.spatial_ldsc.data.writer import ResultWriter
+from gsMap.spatial_ldsc.data.writer import ResultWriter, _result_csv
+
+
+@pytest.mark.parametrize("special", [None, 'quote"here', "a,b", "multi\nline"])
+def test_large_csv_batches_match_pandas_and_keep_one_header(special):
+    n = 3200
+    ids = [f"细胞_{i}|slice" for i in range(n)]
+    if special is not None:
+        ids[-3] = special
+    values = np.geomspace(1e-20, 1.0, n)
+    values[0] = np.nan
+    frame = pd.DataFrame(
+        {
+            "spot": ids,
+            "beta": values.astype(np.float32),
+            "se": (values * 0.3).astype(np.float32),
+            "z": (values * 1e6).astype(np.float32),
+            "p": values,
+            "neg_log10_p": -np.log10(values),
+        }
+    )
+    first = _result_csv(frame.iloc[:1600], header=True)
+    second = _result_csv(frame.iloc[1600:], header=False)
+    actual = bytes(first) + bytes(second)
+    assert actual.count(b"spot,beta,se,z,p,neg_log10_p\n") == 1
+    expected = pd.read_csv(io.StringIO(frame.to_csv(index=False)))
+    pd.testing.assert_frame_equal(pd.read_csv(io.BytesIO(actual)), expected, check_exact=True)
 
 
 def _config():

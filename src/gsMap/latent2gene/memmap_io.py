@@ -28,6 +28,9 @@ logger = logging.getLogger(__name__)
 _LUSTRE_STRIPE_SIZE_BYTES = 4 * 1024**2
 _TMP_MINIMUM_HEADROOM_BYTES = 5 * 1024**3
 _COPY_BUFFER_BYTES = 16 * 1024**2
+_MARKER_MIRROR_MIN_BYTES = 1 << 30
+_SCRATCH_WRITEBACK_BYTES = 1 << 30
+_FLUSH_MARKER_SCRATCH = object()
 
 
 _SCRATCH_OWNER_FILE = "gsmap_owner.json"
@@ -297,6 +300,7 @@ class MemMapDense:
         self.using_tmp = False
         self.tmp_path = None
         self._published = False
+        self.marker_mirror = None
         self._copy_future = None
         self._closed = False
         self._writers_stopped = False
@@ -414,6 +418,30 @@ class MemMapDense:
                 shutil.copy2(original_data_path, tmp_data_path)
                 shutil.copy2(original_meta_path, tmp_meta_path)
                 logger.info(f"Memmap files copied to {self.tmp_subdir}")
+
+    def start_marker_mirror(self):
+        """Stream new, large marker outputs to Lustre alongside local writes.
+
+        Only the sequential marker producer uses this. Its disjoint batches
+        are the sole source of both matrices, and the normal publication
+        barrier still covers both fsyncs and the observation permutation.
+        """
+        if (
+            not self.using_tmp
+            or self.mode != "w"
+            or not isinstance(self.memmap, np.memmap)
+            or self.memmap.nbytes < _MARKER_MIRROR_MIN_BYTES
+            or not callable(getattr(os, "pwrite", None))
+            or self.original_path.with_suffix(".dat").exists()
+            or _filesystem_type(self.original_path) != "lustre"
+            or self.num_write_workers
+        ):
+            return
+        mirror = MemMapDense(self.original_path, self.shape, self.dtype, num_write_workers=0)
+        self.marker_mirror = mirror
+        # Open once before marker workers start, not lazily from each worker.
+        mirror._write_fd = os.open(mirror.data_path, os.O_WRONLY)
+        logger.info(f"Mirroring marker batches from scratch to {mirror.data_path}")
 
     def _sync_tmp_to_original(self):
         """Sequentially publish scratch data to its final storage layout."""
@@ -713,15 +741,17 @@ class MemMapDense:
                     f"as complete: {self.writer_error}"
                 ) from self.writer_error
 
-            # Flush memory map to disk
+            # Flush positional writes through the descriptor first: fsync
+            # releases the GIL while waiting on the disk, whereas mmap.flush
+            # may otherwise block unrelated Python work in the main thread.
             logger.info("Flushing memmap to disk...")
-            self.memmap.flush()
             if self._write_fd is not None:
                 try:
                     os.fsync(self._write_fd)
                 except OSError as error:
                     self.writer_error = error
                     raise
+            self.memmap.flush()
             logger.info("Memmap flush complete")
 
             # Update metadata
@@ -847,6 +877,11 @@ class MemMapDense:
                 f"exposed copy wait={time.perf_counter() - started:.2f}s"
             )
 
+    def _seal_and_copy(self, metadata_updates: dict) -> None:
+        """Durably seal the scratch checkpoint before copying it to the project."""
+        self.mark_complete(metadata_updates=metadata_updates)
+        self._sync_tmp_to_original()
+
     def publish(self, metadata_updates: dict | None = None, *, overlap_copy: bool = False) -> None:
         """Seal local output, optionally overlapping the project copy with rank reads."""
         if self._closed:
@@ -860,16 +895,36 @@ class MemMapDense:
             return
 
         self._stop_writer_threads()
-        self.mark_complete(metadata_updates=metadata_updates)
-        if self.using_tmp and overlap_copy:
-            # All writer threads have stopped, scratch is durable, and only
-            # this immutable mapping is read while the project file is copied.
+        if (
+            self.using_tmp
+            and overlap_copy
+            and self.marker_mirror is None
+            and self.writer_error is None
+        ):
+            # All writes have returned and this handle is now read-only. A
+            # local reader can consume these pages while the worker fsyncs
+            # them. Neither file is marked complete before its own barrier.
             self.memmap.flags.writeable = False
+            updates = dict(metadata_updates or {})
+            self._attrs = {**self.attrs, **updates, "complete": False}
             pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rank-copy")
             try:
-                self._copy_future = pool.submit(self._sync_tmp_to_original)
+                self._copy_future = pool.submit(self._seal_and_copy, updates)
             finally:
                 pool.shutdown(wait=False)
+            return
+        self.mark_complete(metadata_updates=metadata_updates)
+        if self.marker_mirror is not None:
+            mirror = self.marker_mirror
+            # A writer can still hold an open descriptor after the file at
+            # the original path has been removed, replaced or truncated.
+            final = mirror.data_path.stat()
+            if final.st_size != self.memmap.nbytes or not os.path.samestat(
+                os.fstat(mirror._write_fd), final
+            ):
+                raise OSError(f"Marker output changed before publication: {mirror.data_path}")
+            mirror.close(metadata_updates=metadata_updates)
+            self._published = True
             return
         if self.using_tmp:
             self._sync_tmp_to_original()
@@ -896,6 +951,8 @@ class MemMapDense:
         self._dispose()
 
     def _dispose(self) -> None:
+        if self.marker_mirror is not None:
+            self.marker_mirror.abort()
         self._close_memmap_handle()
         self._cleanup_tmp()
         self._closed = True
@@ -1019,6 +1076,7 @@ class ParallelMarkerScoreWriter:
         self._closed = False
         self._output_memmap = output_memmap
         self._output_fd: int | None = None
+        self._flushed_rows = 0
         self.io_backend = "mmap"
         if output_memmap.mode not in ("w", "r+"):
             raise ValueError("Marker-score output must be writable")
@@ -1053,6 +1111,9 @@ class ParallelMarkerScoreWriter:
             self.shared_memmap[cell_indices] = marker_scores
         else:
             pwrite_rows(self._output_fd, self.shape, self.dtype, marker_scores, cell_indices)
+            mirror = self._output_memmap.marker_mirror
+            if mirror is not None:
+                mirror.write_batch(marker_scores, cell_indices)
 
     def _record_error(self, worker_id: int, error: BaseException, error_trace: str) -> None:
         with self.error_lock:
@@ -1090,6 +1151,9 @@ class ParallelMarkerScoreWriter:
                 if self.has_error.is_set():
                     continue
 
+                if item is _FLUSH_MARKER_SCRATCH:
+                    os.fsync(self._output_fd)
+                    continue
                 batch_idx, marker_scores, cell_indices = item
 
                 # Track timing
@@ -1117,6 +1181,15 @@ class ParallelMarkerScoreWriter:
 
         # Only close() owns the shared descriptor and final durability check.
         logger.debug(f"Writer worker {worker_id} stopping")
+
+    def flush_scratch_before_search(self, written_rows: int) -> None:
+        """Overlap local writeback with the next annotation's neighbor search."""
+        if self._output_fd is None or not self._output_memmap.using_tmp:
+            return
+        row_bytes = self.shape[1] * np.dtype(self.dtype).itemsize
+        if (written_rows - self._flushed_rows) * row_bytes >= _SCRATCH_WRITEBACK_BYTES:
+            self.write_queue.put(_FLUSH_MARKER_SCRATCH)
+            self._flushed_rows = written_rows
 
     def reset_for_cell_type(self, cell_type: str):
         """Reset for processing a new cell type"""

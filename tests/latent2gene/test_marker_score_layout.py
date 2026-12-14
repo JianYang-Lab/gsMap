@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import multiprocessing
+import os
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -692,6 +693,51 @@ def test_quick_mode_scratch_handoff_survives_writer_close_and_errors(
     assert not list(scratch.rglob("*.dat"))
 
 
+@pytest.mark.skipif(not hasattr(os, "pwrite"), reason="requires positional writes")
+@pytest.mark.parametrize("fail", [False, True])
+def test_local_rank_sync_can_overlap_reads_but_not_publication(tmp_path, monkeypatch, fail):
+    _force_distinct_scratch_with_capacity(monkeypatch)
+    path = tmp_path / "ranks.dat"
+    rank = MemMapDense(path, (4, 3), num_write_workers=1, tmp_dir=tmp_path / "scratch")
+    values = np.arange(12, dtype=np.float16).reshape(4, 3)
+    rank.write_batch(values, slice(0, 4))
+    started, release = threading.Event(), threading.Event()
+    real_fsync = os.fsync
+
+    def held_fsync(fd):
+        if fd == rank._write_fd:
+            started.set()
+            assert release.wait(10)
+            if fail:
+                raise OSError("local rank flush failed")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", held_fsync)
+    try:
+        rank.publish(metadata_updates={"test_layout": 7}, overlap_copy=True)
+        assert started.wait(5)
+        assert not rank.attrs["complete"]
+        assert rank.attrs["test_layout"] == 7
+        assert not rank.memmap.flags.writeable
+        np.testing.assert_array_equal(rank.memmap, values)
+        assert not MemMapDense.check_complete(rank.data_path)[0]
+        assert not MemMapDense.check_complete(path)[0]
+        with pytest.raises(RuntimeError, match="closed or published"):
+            rank.write_batch(values, slice(0, 4))
+    finally:
+        release.set()
+    if fail:
+        with pytest.raises(OSError, match="local rank flush failed"):
+            rank.finish_copy()
+        assert not MemMapDense.check_complete(path)[0]
+    else:
+        rank.finish_copy()
+        assert MemMapDense.check_complete(path)[1]["test_layout"] == 7
+        np.testing.assert_array_equal(np.fromfile(path, "f2").reshape(values.shape), values)
+    rank.close()
+    assert not rank.tmp_subdir.exists()
+
+
 def test_rank_copy_stays_readable_until_durable(tmp_path, monkeypatch):
     _force_distinct_scratch_with_capacity(monkeypatch)
     rank_path = tmp_path / "ranks.dat"
@@ -933,6 +979,102 @@ def test_staged_marker_output_publishes_data_metadata_and_mapping_together(
         completed._mmap.close()
     assert marker_obs_indices_path(marker_path).is_file()
     assert not list(scratch_dir.glob("memmap_*"))
+
+
+@pytest.mark.skipif(not hasattr(os, "pwrite"), reason="requires positional writes")
+@pytest.mark.parametrize("fail", [False, True])
+def test_early_scratch_writeback_does_not_count_as_a_batch(tmp_path, monkeypatch, fail):
+    from gsMap.latent2gene import memmap_io
+
+    _force_distinct_scratch_with_capacity(monkeypatch)
+    monkeypatch.setattr(memmap_io, "_SCRATCH_WRITEBACK_BYTES", 16)
+    output = MemMapDense(
+        tmp_path / "scores.dat", (8, 2), num_write_workers=0, tmp_dir=tmp_path / "scratch"
+    )
+    writer = ParallelMarkerScoreWriter(output, num_workers=2)
+    original = os.fsync
+    calls = []
+
+    def sync(fd):
+        if fd == writer._output_fd:
+            calls.append(fd)
+            if fail:
+                raise OSError("early scratch failure")
+        return original(fd)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    writer.write_queue.put((0, np.ones((4, 2)), slice(0, 4)))
+    writer.write_queue.join()
+    for n in (0, 3, 4, 5):
+        writer.flush_scratch_before_search(n)
+    writer.write_queue.join()
+    assert writer.get_completed_count() == 1
+    assert len(calls) == 1
+    if fail:
+        with pytest.raises(RuntimeError, match="early scratch failure"):
+            writer.close()
+    else:
+        writer.close()
+        assert len(calls) == 2  # final durability check still runs
+    output.abort()
+    assert not MemMapDense.check_complete(output.original_path)[0]
+
+
+@pytest.mark.skipif(not hasattr(os, "pwrite"), reason="requires positional writes")
+@pytest.mark.parametrize("error", [None, "pwrite", "fsync", "abort", "replace"])
+def test_mirrored_marker_delays_project_publication(tmp_path, monkeypatch, error):
+    from gsMap.latent2gene import memmap_io
+
+    _force_distinct_scratch_with_capacity(monkeypatch)
+    monkeypatch.setattr(memmap_io, "_MARKER_MIRROR_MIN_BYTES", 1)
+    monkeypatch.setattr(memmap_io, "_filesystem_type", lambda _: "lustre")
+    monkeypatch.setattr(memmap_io.shutil, "which", lambda _: None)
+    path = tmp_path / "marker.dat"
+    data = np.arange(64, dtype=np.float16).reshape(8, 8)
+    output = MemMapDense(path, data.shape, num_write_workers=0, tmp_dir=tmp_path / "scratch")
+    output.start_marker_mirror()
+    mirror = output.marker_mirror
+    assert mirror is not None
+    writer = ParallelMarkerScoreWriter(output, num_workers=2)
+    if error in ("pwrite", "fsync"):
+        original = getattr(os, error)
+
+        def fail_project(fd, *args):
+            if fd == mirror._write_fd:
+                raise OSError("project I/O failed")
+            return original(fd, *args)
+
+        monkeypatch.setattr(os, error, fail_project)
+
+    for start in (4, 0):
+        writer.write_queue.put((start, data[start : start + 4], slice(start, start + 4)))
+    writer.write_queue.join()
+    assert not MemMapDense.check_complete(path)[0]
+    if error == "pwrite":
+        with pytest.raises(RuntimeError, match="project I/O failed"):
+            writer.close()
+    elif error == "abort":
+        writer.abort()
+    else:
+        writer.close()
+        np.testing.assert_array_equal(output.memmap, data)
+        np.testing.assert_array_equal(mirror.memmap, data)
+        assert not MemMapDense.check_complete(path)[0]
+        if error == "fsync":
+            with pytest.raises(OSError, match="project I/O failed"):
+                output.publish()
+        elif error == "replace":
+            path.rename(tmp_path / "moved.dat")
+            path.write_bytes(data.tobytes())
+            with pytest.raises(OSError, match="changed before publication"):
+                output.publish()
+        else:
+            output.close(metadata_updates={"test_layout": 3})
+            assert MemMapDense.check_complete(path)[1]["test_layout"] == 3
+    output.abort()
+    assert mirror._write_fd is None
+    assert MemMapDense.check_complete(path)[0] == (error is None)
+    assert not output.tmp_subdir.exists()
 
 
 def test_check_complete_accepts_metadata_path(tmp_path):

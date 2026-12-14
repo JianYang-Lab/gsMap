@@ -145,6 +145,11 @@ class SharedRegressionBackend(AbstractContextManager):
         return type(self.moments).__name__ if self.moments is not None else "JAX"
 
     @property
+    def keep_half_markers(self) -> bool:
+        """Only the direct GPU kernel can overlap a half-sized marker transfer."""
+        return self.platform == "gpu" and getattr(self.moments, "direct_csr", False)
+
+    @property
     def cpu_moments(self) -> bool:
         return self.moments is not None and self.platform == "cpu"
 

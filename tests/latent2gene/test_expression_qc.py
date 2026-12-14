@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 
+from gsMap.latent2gene import rank_calculator as rank
 from gsMap.latent2gene.rank_calculator import RankCalculator, filter_cells
 from gsMap.utils.expression_qc import expression_row_metrics, h5_expression_row_metrics
 
@@ -21,6 +22,92 @@ def _noncanonical_counts():
         ),
         shape=(4, 25),
     )
+
+
+@pytest.mark.parametrize("dtype", [np.int64, np.float32, np.float64])
+def test_unsorted_rank_input_keeps_distinct_columns_even_after_permutation(
+    tmp_path, monkeypatch, dtype
+):
+    monkeypatch.setattr(rank, "_UNSORTED_CSR_SCAN_MIN_NNZ", 0)
+    matrix = sp.csr_matrix(
+        (np.array([5, 0, 2, 1, 5, -3], dtype=dtype), [3, 0, 2, 3, 1, 0], [0, 3, 3, 6]),
+        shape=(3, 4),
+    )
+    path = tmp_path / "unsorted.h5ad"
+    ad.AnnData(matrix).write_h5ad(path)
+    with h5py.File(path, "r") as f:
+        x = f["X"]
+        with pytest.raises(ValueError, match="nonnegative"):
+            rank._rank_feature_counts(x, allow_negative=False)
+        for rows in (1, 3):
+            counts = rank._rank_feature_counts(x, allow_negative=True, chunk_rows=rows)
+            np.testing.assert_array_equal(counts, [2, 0, 3])
+
+    loaded = rank._read_rank_input(
+        rank._RankInputRequest(
+            "e16", path, 0, np.array([True, False, True]), "X", ("1", "0", "2", "3")
+        )
+    ).X
+    assert loaded.dtype == np.float32
+    assert loaded.nnz == 5
+    assert not loaded.has_sorted_indices
+    assert not loaded.has_canonical_format
+    np.testing.assert_array_equal(loaded.toarray(), matrix.toarray()[[0, 2]][:, [1, 0, 2, 3]])
+    canonical = loaded.sorted_indices()
+    tables = rank._build_log_rank_lookup(4)
+
+    def rank_arrays(m):
+        return rank._sparse_log_rank_bits(m.indptr, m.indices, m.data, 4, *tables)
+
+    for actual, expected in zip(rank_arrays(loaded), rank_arrays(canonical), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_duplicate_csr_rank_columns_use_original_reduction(tmp_path, monkeypatch):
+    monkeypatch.setattr(rank, "_UNSORTED_CSR_SCAN_MIN_NNZ", 0)
+    matrix = sp.csr_matrix(
+        (np.array([3, 1, -3, 2, 0, 5, 4]), [2, 0, 2, 1, 2, 0, 1], [0, 3, 7]), shape=(2, 3)
+    )
+    path = tmp_path / "duplicates.h5ad"
+    ad.AnnData(matrix).write_h5ad(path)
+    with h5py.File(path, "r") as f:
+        counts = rank._rank_feature_counts(f["X"], allow_negative=True, chunk_rows=1)
+        np.testing.assert_array_equal(counts, [1, 2])
+        with pytest.raises(ValueError, match="nonnegative"):
+            rank._rank_feature_counts(f["X"], allow_negative=False)
+    loaded = rank._read_rank_input(
+        rank._RankInputRequest("e16", path, 0, np.ones(2, dtype=bool), "X", ("2", "0", "1"))
+    ).X
+    assert loaded.has_canonical_format
+    assert loaded.nnz == 3
+    np.testing.assert_array_equal(loaded.toarray(), matrix.toarray()[:, [2, 0, 1]])
+
+
+@pytest.mark.parametrize("bad_value", [np.nan, np.inf, -np.inf])
+def test_unsorted_qc_rejects_nonfinite_values_even_for_signed_layers(
+    tmp_path, monkeypatch, bad_value
+):
+    monkeypatch.setattr(rank, "_UNSORTED_CSR_SCAN_MIN_NNZ", 0)
+    matrix = sp.csr_matrix(([bad_value, -2.0], [1, 0], [0, 2]), shape=(1, 2))
+    path = tmp_path / "nonfinite.h5ad"
+    ad.AnnData(matrix).write_h5ad(path)
+    with h5py.File(path, "r") as f, pytest.raises(ValueError, match="finite"):
+        rank._rank_feature_counts(f["X"], allow_negative=True)
+
+
+def test_rank_column_scan_bounds_and_fallback(monkeypatch):
+    ptr = np.asarray([0, 2], dtype=np.int32)
+    with pytest.raises(ValueError, match="gene index"):
+        rank._unique_row_columns(ptr, np.array([2, 3], dtype=np.int32), 3)
+    with pytest.raises(ValueError, match="row pointers"):
+        rank._unique_row_columns(ptr, np.array([0], dtype=np.int32), 1)
+    # Wide and tiny unsorted inputs must not allocate a gene-sized timestamp table.
+    narrow = sp.csr_matrix(([1, 2], [1, 0], ptr), shape=(1, 2))
+    assert not rank._rank_columns_unique(narrow)
+    monkeypatch.setattr(rank, "_UNSORTED_CSR_SCAN_MIN_NNZ", 0)
+    assert rank._rank_columns_unique(narrow)
+    wide = sp.csr_matrix(([1, 2], [1, 0], ptr), shape=(1, (1 << 20) + 1))
+    assert not rank._rank_columns_unique(wide)
 
 
 @pytest.mark.parametrize("encoding", ["csr", "csc", "dense"])

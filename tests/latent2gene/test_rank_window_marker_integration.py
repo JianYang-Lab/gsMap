@@ -9,9 +9,29 @@ from gsMap.config import MarkerScoreCrossSliceStrategy
 from gsMap.latent2gene.marker_scores import (
     MarkerScoreCalculator,
     _marker_write_plan,
+    _stream_slice_stats,
     compute_marker_scores_3d_from_cache_jax,
     compute_marker_scores_from_cache_jax,
 )
+
+
+@pytest.mark.parametrize("half_products", [False, True])
+def test_streaming_precision_and_masked_rows(half_products):
+    cache = jnp.array([[8.7, 9.125, 8.25], [8.25, 8.625, 8.9], [8.5, 8.3, 9.6]], dtype=jnp.float16)
+    indices = jnp.array([[0, 1, 2, 0, 0, 0]])
+    weights = jnp.array([[1, 3, 3, 0, 0, 0]], dtype=jnp.float16)
+    total, sums, fraction = _stream_slice_stats(
+        cache, indices, weights, cache.min(axis=1), (1, 2, 3), half_products=half_products
+    )
+    precision = np.float16 if half_products else np.float32
+    normalized = np.asarray(weights[0, :3] / 7).astype(precision)
+    products = np.asarray(cache).astype(precision) * normalized[:, None]
+    expected = products.sum(axis=0, dtype=np.float32).astype(np.float16)
+    np.testing.assert_array_equal(total[0, 0], expected)
+    np.testing.assert_array_equal(total[0, 1], 0)
+    np.testing.assert_array_equal(sums.ravel(), [7, 0])
+    np.testing.assert_allclose(fraction[0, 0], 2 / 3, atol=5e-4)
+    np.testing.assert_array_equal(fraction[0, 1], 0)
 
 
 def test_grouped_marker_write_plan_bounds_memory():

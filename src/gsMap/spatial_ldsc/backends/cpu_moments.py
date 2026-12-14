@@ -12,45 +12,114 @@ _TILE_ROWS = 512
 
 
 @njit(inline="always")
+def _row_parameters(spatial, positions, features, offset, trait, row):
+    """Bind one SNP's LD row and scalar annotations outside the cell loop."""
+    values = spatial[positions[trait, row] - offset]
+    f = features[trait]
+    return values, f[0, row], f[1, row], f[2, row], f[3, row], f[4, row], f[5, row]
+
+
+@njit(inline="always")
+def _row_terms(params, cell, h, nbar):
+    """Packed X'WX (upper triangle) and X'Wy, with a unit intercept.
+
+    The design, LD and h are all float32. Parentheses preserve the original
+    multiplication order; in particular (x * weight) * b0 is not (x * b0) * weight.
+    """
+    values, n, b0, b1, y, total, wld = params
+    value = values[cell]
+    ld = max(value + total, np.float32(1))
+    c = h * n / np.float32(10000)
+    term = np.float32(1) + c * ld
+    weight = np.float32(1) / (np.float32(2) * (term * term) * wld)
+    x = value * n / nbar
+    wx = x * weight
+    return (
+        x * x * weight,
+        wx * b0,
+        wx * b1,
+        wx,
+        weight * (b0 * b0),
+        weight * (b0 * b1),
+        weight * b0,
+        weight * (b1 * b1),
+        weight * b1,
+        weight,
+        wx * y,
+        weight * (b0 * y),
+        weight * (b1 * y),
+        weight * y,
+    )
+
+
+@njit(inline="always")
 def _add_rows(acc, spatial, positions, features, nbar, hsq, offset, trait, begin, end):
     """Accumulate rows in the original order for both memory layouts."""
     n_cells = spatial.shape[1]
-    for row in range(begin, end):
-        source_row = positions[trait, row] - offset
-        n = features[trait, 0, row]
-        b0, b1, b2 = features[trait, 1, row], features[trait, 2, row], np.float32(1)
-        y = features[trait, 3, row]
-        wld_row = features[trait, 5, row]
-        p00 = np.float32(b0 * b0)
-        p01 = np.float32(b0 * b1)
-        p02 = np.float32(b0 * b2)
-        p11 = np.float32(b1 * b1)
-        p12 = np.float32(b1 * b2)
-        p22 = np.float32(b2 * b2)
-        py0, py1, py2 = np.float32(b0 * y), np.float32(b1 * y), np.float32(b2 * y)
+    # Update each of the 14 accumulators once per eight SNPs, always left to
+    # right. Never cross a partial-sum, jackknife block or tile boundary.
+    # Constant tuple indices are deliberate: a dynamic loop over fields
+    # makes Numba materialize the tuples instead of vectorizing over cells.
+    limit = begin + (end - begin) // 8 * 8
+    for row in range(begin, limit, 8):
+        p0 = _row_parameters(spatial, positions, features, offset, trait, row)
+        p1 = _row_parameters(spatial, positions, features, offset, trait, row + 1)
+        p2 = _row_parameters(spatial, positions, features, offset, trait, row + 2)
+        p3 = _row_parameters(spatial, positions, features, offset, trait, row + 3)
+        p4 = _row_parameters(spatial, positions, features, offset, trait, row + 4)
+        p5 = _row_parameters(spatial, positions, features, offset, trait, row + 5)
+        p6 = _row_parameters(spatial, positions, features, offset, trait, row + 6)
+        p7 = _row_parameters(spatial, positions, features, offset, trait, row + 7)
         for cell in range(n_cells):
-            value = spatial[source_row, cell]
-            ld = max(np.float32(value + features[trait, 4, row]), np.float32(1))
-            c = np.float32(np.float32(hsq[trait, cell] * n) / np.float32(10000))
-            term = np.float32(np.float32(1) + np.float32(c * ld))
-            denominator = np.float32(np.float32(np.float32(2) * np.float32(term * term)) * wld_row)
-            weight = np.float32(np.float32(1) / denominator)
-            x = np.float32(np.float32(value * n) / nbar[trait])
-            wx = np.float32(x * weight)
-            acc[0, cell] += np.float32(np.float32(np.float32(x * x) * weight))
-            acc[1, cell] += np.float32(np.float32(wx * b0))
-            acc[2, cell] += np.float32(np.float32(wx * b1))
-            acc[3, cell] += np.float32(np.float32(wx * b2))
-            acc[4, cell] += np.float32(np.float32(weight * p00))
-            acc[5, cell] += np.float32(np.float32(weight * p01))
-            acc[6, cell] += np.float32(np.float32(weight * p02))
-            acc[7, cell] += np.float32(np.float32(weight * p11))
-            acc[8, cell] += np.float32(np.float32(weight * p12))
-            acc[9, cell] += np.float32(np.float32(weight * p22))
-            acc[10, cell] += np.float32(np.float32(wx * y))
-            acc[11, cell] += np.float32(np.float32(weight * py0))
-            acc[12, cell] += np.float32(np.float32(weight * py1))
-            acc[13, cell] += np.float32(np.float32(weight * py2))
+            a = _row_terms(p0, cell, hsq[trait, cell], nbar[trait])
+            b = _row_terms(p1, cell, hsq[trait, cell], nbar[trait])
+            c = _row_terms(p2, cell, hsq[trait, cell], nbar[trait])
+            d = _row_terms(p3, cell, hsq[trait, cell], nbar[trait])
+            e = _row_terms(p4, cell, hsq[trait, cell], nbar[trait])
+            f = _row_terms(p5, cell, hsq[trait, cell], nbar[trait])
+            g = _row_terms(p6, cell, hsq[trait, cell], nbar[trait])
+            h = _row_terms(p7, cell, hsq[trait, cell], nbar[trait])
+            acc[0, cell] = acc[0, cell] + a[0] + b[0] + c[0] + d[0] + e[0] + f[0] + g[0] + h[0]
+            acc[1, cell] = acc[1, cell] + a[1] + b[1] + c[1] + d[1] + e[1] + f[1] + g[1] + h[1]
+            acc[2, cell] = acc[2, cell] + a[2] + b[2] + c[2] + d[2] + e[2] + f[2] + g[2] + h[2]
+            acc[3, cell] = acc[3, cell] + a[3] + b[3] + c[3] + d[3] + e[3] + f[3] + g[3] + h[3]
+            acc[4, cell] = acc[4, cell] + a[4] + b[4] + c[4] + d[4] + e[4] + f[4] + g[4] + h[4]
+            acc[5, cell] = acc[5, cell] + a[5] + b[5] + c[5] + d[5] + e[5] + f[5] + g[5] + h[5]
+            acc[6, cell] = acc[6, cell] + a[6] + b[6] + c[6] + d[6] + e[6] + f[6] + g[6] + h[6]
+            acc[7, cell] = acc[7, cell] + a[7] + b[7] + c[7] + d[7] + e[7] + f[7] + g[7] + h[7]
+            acc[8, cell] = acc[8, cell] + a[8] + b[8] + c[8] + d[8] + e[8] + f[8] + g[8] + h[8]
+            acc[9, cell] = acc[9, cell] + a[9] + b[9] + c[9] + d[9] + e[9] + f[9] + g[9] + h[9]
+            acc[10, cell] = (
+                acc[10, cell] + a[10] + b[10] + c[10] + d[10] + e[10] + f[10] + g[10] + h[10]
+            )
+            acc[11, cell] = (
+                acc[11, cell] + a[11] + b[11] + c[11] + d[11] + e[11] + f[11] + g[11] + h[11]
+            )
+            acc[12, cell] = (
+                acc[12, cell] + a[12] + b[12] + c[12] + d[12] + e[12] + f[12] + g[12] + h[12]
+            )
+            acc[13, cell] = (
+                acc[13, cell] + a[13] + b[13] + c[13] + d[13] + e[13] + f[13] + g[13] + h[13]
+            )
+
+    for row in range(limit, end):
+        p0 = _row_parameters(spatial, positions, features, offset, trait, row)
+        for cell in range(n_cells):
+            a = _row_terms(p0, cell, hsq[trait, cell], nbar[trait])
+            acc[0, cell] += a[0]
+            acc[1, cell] += a[1]
+            acc[2, cell] += a[2]
+            acc[3, cell] += a[3]
+            acc[4, cell] += a[4]
+            acc[5, cell] += a[5]
+            acc[6, cell] += a[6]
+            acc[7, cell] += a[7]
+            acc[8, cell] += a[8]
+            acc[9, cell] += a[9]
+            acc[10, cell] += a[10]
+            acc[11, cell] += a[11]
+            acc[12, cell] += a[12]
+            acc[13, cell] += a[13]
 
 
 @njit(nogil=True, parallel=True, cache=True)

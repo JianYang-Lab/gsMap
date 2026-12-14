@@ -22,6 +22,7 @@ import jax.scipy
 import numpy as np
 import pandas as pd
 from anndata._io.specs import read_elem
+from anndata.io import sparse_dataset
 from jax import jit
 from numba import get_num_threads, get_thread_id, njit, prange, set_num_threads
 from rich.console import Console
@@ -40,20 +41,28 @@ from scipy.sparse import csr_matrix
 from gsMap.config import LatentToGeneConfig
 from gsMap.config.latent2gene_config import ExpressionDataType, validate_expression_contract
 from gsMap.logging_config import is_interactive_output
-from gsMap.utils.expression_qc import expression_row_metrics, h5_expression_row_metrics
+from gsMap.utils.expression_qc import (
+    canonical_expression_block,
+    expression_row_metrics,
+    h5_expression_row_metrics,
+    validate_expression_values,
+)
 from gsMap.utils.h5ad import read_dataframe_columns
 
 from .memmap_io import MemMapDense
+from .rank_layout import RANK_ROW_KEY, rank_layout, spatial_write_order
 
 logger = logging.getLogger(__name__)
 
 _MIB = 1024**2
+_RANK_LAYOUT_MIN_BYTES = 2 * 1024**3
 _TARGET_SPARSE_RANK_BATCH_BYTES = 64 * _MIB
 _SPARSE_RANK_BATCH_SIZE_CHOICES = (250, 500, 1000, 2000)
 _MAX_HISTOGRAM_RANK_VALUE = 65_536
 _RANK_LOG_PERCENT_STEP = 10
 _RANK_LOG_INTERVAL_SECONDS = 60.0
 _GENE_INDEX_REMAP_CHUNK = 8_000_000
+_UNSORTED_CSR_SCAN_MIN_NNZ = 1_000_000
 
 
 class _RankProgressReporter:
@@ -170,16 +179,26 @@ def _sparse_log_rank_bits(
     n_genes: int,
     log_rank_float32: np.ndarray,
     log_rank_float16_bits: np.ndarray,
+    output_rows: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Resolve thread-local workspace dimensions outside the cached kernel."""
+    if output_rows is None:
+        output_rows = np.arange(len(indptr) - 1)
     return _rank_sparse_rows(
-        indptr, indices, data, n_genes, log_rank_float32, log_rank_float16_bits, get_num_threads()
+        indptr,
+        indices,
+        data,
+        n_genes,
+        log_rank_float32,
+        log_rank_float16_bits,
+        get_num_threads(),
+        output_rows,
     )
 
 
 @njit(parallel=True, cache=True)
 def _rank_sparse_rows(
-    indptr, indices, data, n_genes, log_rank_float32, log_rank_float16_bits, n_threads
+    indptr, indices, data, n_genes, log_rank_float32, log_rank_float16_bits, n_threads, output_rows
 ):
     """Exactly rank sparse rows while directly encoding float16 output bits."""
     n_rows = indptr.size - 1
@@ -188,6 +207,8 @@ def _rank_sparse_rows(
     thread_fractions = np.zeros((n_threads, n_genes), dtype=np.int32)
 
     for row in prange(n_rows):
+        # Scatter only the encoded output, not the floating-point reductions.
+        dest = output_rows[row]
         thread = get_thread_id()
         start = indptr[row]
         end = indptr[row + 1]
@@ -218,7 +239,7 @@ def _rank_sparse_rows(
         zero_log_rank = log_rank_float32[zero_rank_code]
         zero_log_rank_bits = log_rank_float16_bits[zero_rank_code]
         for gene in range(n_genes):
-            output[row, gene] = zero_log_rank_bits
+            output[dest, gene] = zero_log_rank_bits
             thread_sums[thread, gene] += zero_log_rank
 
         if use_histogram:
@@ -236,7 +257,7 @@ def _rank_sparse_rows(
             for position in range(start, end):
                 gene = indices[position]
                 rank_code = rank_codes[int(data[position])]
-                output[row, gene] = log_rank_float16_bits[rank_code]
+                output[dest, gene] = log_rank_float16_bits[rank_code]
                 thread_sums[thread, gene] += log_rank_float32[rank_code] - zero_log_rank
                 thread_fractions[thread, gene] += 1
         else:
@@ -251,7 +272,7 @@ def _rank_sparse_rows(
                 for sorted_position in range(group_start, group_end):
                     source_position = start + order[sorted_position]
                     gene = indices[source_position]
-                    output[row, gene] = log_rank_float16_bits[rank_code]
+                    output[dest, gene] = log_rank_float16_bits[rank_code]
                     thread_sums[thread, gene] += log_rank_float32[rank_code] - zero_log_rank
                     thread_fractions[thread, gene] += 1
                 group_start = group_end
@@ -443,7 +464,58 @@ def _align_csr_gene_columns(X: csr_matrix, canonical_to_current: np.ndarray) -> 
         end = min(start + _GENE_INDEX_REMAP_CHUNK, X.indices.size)
         X.indices[start:end] = current_to_canonical[X.indices[start:end]]
     X.has_sorted_indices = False
+    X.has_canonical_format = False
     return X
+
+
+@njit(nogil=True, cache=True)
+def _unique_row_columns(indptr, indices, n_genes):
+    """Check unsorted CSR rows in linear time, with one timestamp per gene."""
+    seen = np.full(n_genes, -1, dtype=np.int64)
+    if indptr[0] != 0 or indptr[-1] != len(indices):
+        raise ValueError("Invalid expression CSR row pointers")
+    for row in range(len(indptr) - 1):
+        start, end = indptr[row], indptr[row + 1]
+        if end < start or end > len(indices):
+            raise ValueError("Invalid expression CSR row pointers")
+        for pos in range(start, end):
+            gene = indices[pos]
+            if gene < 0 or gene >= n_genes:
+                raise ValueError("Expression CSR gene index out of range")
+            if seen[gene] == row:
+                return False
+            seen[gene] = row
+    return True
+
+
+def _rank_columns_unique(matrix):
+    # Avoid compiling for small unsorted inputs, and cap the lookup at 8 MiB.
+    return matrix.has_canonical_format or (
+        matrix.nnz >= _UNSORTED_CSR_SCAN_MIN_NNZ
+        and matrix.shape[1] <= 1 << 20
+        and _unique_row_columns(matrix.indptr, matrix.indices, matrix.shape[1])
+    )
+
+
+def _rank_feature_counts(node, *, allow_negative, chunk_rows=8192):
+    """QC only needs distinct nonzero counts, not sums in canonical column order."""
+    if node.attrs.get("encoding-type") != "csr_matrix":
+        counts, _ = h5_expression_row_metrics(
+            node, allow_negative=allow_negative, chunk_rows=chunk_rows
+        )
+        return counts
+    source = sparse_dataset(node)
+    counts = np.empty(source.shape[0], dtype=np.int32)
+    for start in range(0, len(counts), chunk_rows):
+        stop = min(start + chunk_rows, len(counts))
+        block = source[start:stop]
+        if _rank_columns_unique(block):
+            validate_expression_values(block.data, allow_negative=allow_negative)
+            block.eliminate_zeros()
+        else:
+            block = canonical_expression_block(block, allow_negative=allow_negative)
+        counts[start:stop] = np.diff(block.indptr)
+    return counts
 
 
 def _select_rank_matrix_element(
@@ -517,15 +589,22 @@ def _read_rank_input(request: _RankInputRequest) -> _RankInput:
         X = csr_matrix(X, dtype=np.float32)
     else:
         X = X.tocsr()
-        if X.dtype != np.float32:
+    # Ranking scatters by gene, so a permutation of *distinct* columns is
+    # immaterial. scipy.sparse.astype implicitly sorts to merge duplicates.
+    # Only bypass that sort for a proven unique, privately loaded matrix.
+    unique = _rank_columns_unique(X)
+    if X.dtype != np.float32:
+        if unique:
+            X.data = X.data.astype(np.float32)
+        else:
             X = X.astype(np.float32)
     gene_order_aligned = canonical_to_current is not None
     if canonical_to_current is not None:
         X = _align_csr_gene_columns(X, canonical_to_current)
         var_names = list(request.expected_var_names)
-    X.sum_duplicates()
+    if not unique:
+        X.sum_duplicates()
     X.eliminate_zeros()
-    X.sort_indices()
 
     obsm = _subset_obsm_rows(obsm, keep, obs.index)
     prepare_seconds = time.perf_counter() - prepare_started_at
@@ -612,6 +691,7 @@ def rank_data_jax(
     progress=None,
     progress_task=None,
     progress_reporter: _RankProgressReporter | None = None,
+    write_order: np.ndarray | None = None,
 ):
     """Exact sparse rank calculation with a fixed-shape dense-JAX fallback.
 
@@ -626,6 +706,7 @@ def rank_data_jax(
         progress: Progress instance for updates
         progress_task: Task ID for progress updates
         progress_reporter: Optional durable logger for global rank progress and throughput
+        write_order: Section-local observation indices grouped within each compute chunk
 
     Returns:
         Tuple of (sum_log_ranks, sum_frac) as numpy arrays
@@ -685,6 +766,14 @@ def rank_data_jax(
 
         chunk_X = X[start_idx:end_idx]
         valid_rows = end_idx - start_idx
+        output_rows = None
+        if write_order is not None:
+            local = write_order[start_idx:end_idx] - start_idx
+            expected = np.arange(valid_rows)
+            if local.dtype.kind not in "iu" or not np.array_equal(np.sort(local), expected):
+                raise ValueError("Rank write order must permute each chunk independently")
+            output_rows = np.empty_like(expected)
+            output_rows[local] = expected
         compute_started_at = time.perf_counter()
         if use_sparse_backend:
             chunk_log_rank_bits, chunk_sum_log_ranks, chunk_sum_frac = _sparse_log_rank_bits(
@@ -694,6 +783,7 @@ def rank_data_jax(
                 n_genes,
                 log_rank_float32,
                 log_rank_float16_bits,
+                output_rows,
             )
             chunk_log_ranks_np = chunk_log_rank_bits.view(np.float16)
         else:
@@ -706,6 +796,8 @@ def rank_data_jax(
                 jnp.asarray(chunk_dense), valid_rows
             )
             chunk_log_ranks_np = np.asarray(chunk_log_ranks[:valid_rows])
+            if write_order is not None:
+                chunk_log_ranks_np = chunk_log_ranks_np[local]
         compute_seconds += time.perf_counter() - compute_started_at
 
         # Update global accumulators
@@ -875,6 +967,8 @@ class RankCalculator:
         sum_frac = None
         total_cells = 0
         rank_memmap = None
+        rank_rows = None
+        layout_updates = None
         current_row_offset = 0  # Track current position in rank memory map
 
         # First pass: count total cells and determine which cells to keep
@@ -915,9 +1009,7 @@ class RankCalculator:
                 X_group, _matrix_source = _select_rank_matrix_element(f, data_layer)
                 # Noncounts use distinct nonzero features, including signed
                 # standardized values. Row sums are never used as UMI depth.
-                n_genes_per_cell, _ = h5_expression_row_metrics(
-                    X_group, allow_negative=allow_negative
-                )
+                n_genes_per_cell = _rank_feature_counts(X_group, allow_negative=allow_negative)
 
                 if annotation_key is not None:
                     if annotation_key not in adata_temp_obs.columns:
@@ -1108,10 +1200,35 @@ class RankCalculator:
                             queue_size=min(100, max(2, (2 * 1024**3) // max(1, write_bytes))),
                         )
                         self._active_rank_memmap = rank_memmap
+                        if (
+                            os.environ.get("GSMAP_EXPERIMENTAL_RANK_LAYOUT") == "1"
+                            and not rank_memmap.using_tmp
+                            and rank_memmap.filesystem_type == "lustre"
+                            and rank_memmap.memmap.nbytes >= _RANK_LAYOUT_MIN_BYTES
+                            and getattr(self.config, "dataset_type", None)
+                            in ("spatial2D", "spatial3D")
+                        ):
+                            rank_rows = np.empty(total_cells_expected, dtype=np.int64)
+                            logger.info(
+                                "Grouping rank writes by annotation and spatial locality on Lustre"
+                            )
                         sum_log_ranks = np.zeros(n_genes, dtype=np.float64)
                         sum_frac = np.zeros(n_genes, dtype=np.float64)
 
                     n_cells = X.shape[0]
+                    write_order = None
+                    if RANK_ROW_KEY in rank_input.obs:
+                        raise ValueError(f"Reserved rank column already exists: {RANK_ROW_KEY}")
+                    if rank_rows is not None:
+                        write_order = spatial_write_order(
+                            rank_input.obs,
+                            rank_input.obsm[self.config.spatial_key],
+                            annotation_key,
+                            rank_batch_size,
+                        )
+                        rank_rows[current_row_offset + write_order] = (
+                            current_row_offset + np.arange(n_cells)
+                        )
 
                     with Progress(
                         SpinnerColumn(),
@@ -1149,6 +1266,7 @@ class RankCalculator:
                             progress=chunk_progress,
                             progress_task=chunk_task,
                             progress_reporter=rank_progress_reporter,
+                            write_order=write_order,
                         )
                         sample_rank_seconds = time.perf_counter() - sample_rank_started_at
 
@@ -1251,6 +1369,9 @@ class RankCalculator:
 
                 # Ensure the var_names are the common genes
                 concatenated_adata.var_names = gene_list
+                if rank_rows is not None:
+                    concatenated_adata.obs[RANK_ROW_KEY] = rank_rows
+                    layout_updates = {"rank_row_layout": rank_layout(rank_rows)}
 
                 # Save concatenated adata
                 concatenated_adata.write_h5ad(concat_adata_path)
@@ -1281,7 +1402,7 @@ class RankCalculator:
             )
         publish_started_at = time.perf_counter()
         asynchronous = self.overlap_rank_copy and rank_memmap.using_tmp
-        rank_memmap.publish(overlap_copy=asynchronous)
+        rank_memmap.publish(metadata_updates=layout_updates, overlap_copy=asynchronous)
         publish_seconds = time.perf_counter() - publish_started_at
         rank_output_bytes = total_cells_expected * n_genes * np.dtype(np.float16).itemsize
         # Direct writes already ran while ranking; a background copy may not

@@ -33,8 +33,10 @@ def _gather_half_rows(bits, genes, decode):
     return result
 
 
-def _project_marker_rows(rows, genes):
-    """Select columns and transpose to gene × spot float32 without a half-sized copy."""
+def _project_marker_rows(rows, genes, *, keep_half=False):
+    """Select genes as gene × spot; never downcast a higher-precision source."""
+    if keep_half and rows.dtype == np.float16:
+        return np.ascontiguousarray(rows[:, genes].T)
     if (
         rows.dtype == np.float16
         and rows.flags.c_contiguous
@@ -100,6 +102,7 @@ class SpatialLDChunkSource:
             else None
         )
         self._matrix_reader: MatrixRowReader | None = None
+        self.keep_half_markers = False
 
     def _chunk_selection(
         self, chunk_index: int
@@ -137,7 +140,9 @@ class SpatialLDChunkSource:
                 row_selector.stop,
             )
         else:
-            marker_score_chunk = self._fetch_marker_score_chunk(row_selector)
+            marker_score_chunk = self._fetch_marker_score_chunk(
+                row_selector, keep_half=defer_ldscore_to_compute and self.keep_half_markers
+            )
             if defer_ldscore_to_compute:
                 return (
                     None,
@@ -264,7 +269,9 @@ class SpatialLDChunkSource:
             raise RuntimeError("Marker-score chunk falls outside its loaded window")
 
         marker_score_chunk = _project_marker_rows(
-            window.values[relative_start:relative_end], self.marker_score_gene_indices
+            window.values[relative_start:relative_end],
+            self.marker_score_gene_indices,
+            keep_half=defer_ldscore_to_compute and self.keep_half_markers,
         )
         if defer_ldscore_to_compute:
             return (
@@ -295,14 +302,18 @@ class SpatialLDChunkSource:
             chunk_all_snps = np.asarray(chunk_raw)
         return np.take(chunk_all_snps, self.ldscore_snp_positions, axis=0)
 
-    def _fetch_marker_score_chunk(self, row_selector: slice | np.ndarray) -> np.ndarray:
+    def _fetch_marker_score_chunk(
+        self, row_selector: slice | np.ndarray, *, keep_half: bool = False
+    ) -> np.ndarray:
         if self.marker_score_adata is None or self.marker_score_gene_indices is None:
             raise RuntimeError("Marker-score chunk source is not initialized")
 
         if isinstance(row_selector, slice):
             if self._matrix_reader is not None:
                 rows = self._read_contiguous_marker_rows(row_selector.start, row_selector.stop)
-                return _project_marker_rows(rows, self.marker_score_gene_indices)
+                return _project_marker_rows(
+                    rows, self.marker_score_gene_indices, keep_half=keep_half
+                )
             marker_score_chunk = self.marker_score_adata.X[
                 row_selector, self.marker_score_gene_indices
             ]
@@ -312,6 +323,8 @@ class SpatialLDChunkSource:
             marker_score_chunk = self.marker_score_adata.X[row_selector][
                 :, self.marker_score_gene_indices
             ]
+        if keep_half and marker_score_chunk.dtype == np.float16:
+            return np.ascontiguousarray(marker_score_chunk.T)
         return marker_score_chunk.T.astype(np.float32)
 
     def compute_ldscore_from_marker_chunk(self, marker_score_chunk: np.ndarray) -> np.ndarray:

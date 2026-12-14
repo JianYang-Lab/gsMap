@@ -101,6 +101,29 @@ def test_cpu_moments(blocks, cells, traits):
     backend.close()
 
 
+def test_cpu_grouped_moments_preserve_single_row_updates_and_partial_sums():
+    from gsMap.spatial_ldsc.backends.cpu_moments import _add_rows
+
+    # The same kernel takes only the scalar tail when called for one SNP.
+    # Nonzero starts, gaps in positions and a prior partial sum are intentional.
+    rng = np.random.default_rng(789)
+    spatial = rng.random((399, 19), dtype=np.float32)
+    positions = np.arange(13, 13 + 160 * 2, 2, dtype=np.int32)[None, :]
+    features = rng.random((1, 6, 160), dtype=np.float32)
+    features[:, 0] *= 50_000
+    features[:, 5] += 1
+    h = rng.random((1, 19), dtype=np.float32)
+    args = (spatial, positions, features, np.array([25123], np.float32), h, 13, 0)
+    initial = rng.random((14, 19), dtype=np.float32)
+    reference = initial.copy()
+    for row in range(3, 140):
+        _add_rows(reference, *args, row, row + 1)
+        if row < 20 or row >= 129:
+            actual = initial.copy()
+            _add_rows(actual, *args, 3, row + 1)
+            np.testing.assert_array_equal(actual, reference)
+
+
 def test_streamed_cpu_matches_materialized_across_masked_blocks_and_tail():
     # Non-divisible block sizes, holes between SNPs, a tiny tail and a block
     # spanning multiple 512-SNP tiles. Force the reference via trait grouping.
@@ -400,7 +423,8 @@ def test_direct_csr_matches_double_reference_with_empty_odd_and_tail_rows(monkey
 
 @pytest.mark.skipif(os.environ.get("JAX_PLATFORMS") != "cuda", reason="CUDA opt-in required")
 @pytest.mark.parametrize(
-    ("blocks", "cells", "traits"), [(3, 1, 1), (7, 17, 3), (11, 37, 5), (200, 100, 4), (7, 7, 19)]
+    ("blocks", "cells", "traits"),
+    [(3, 1, 1), (7, 17, 3), (11, 37, 5), (200, 100, 4), (7, 7, 19), (8, 128, 5), (11, 128, 3)],
 )
 def test_gpu_moments(blocks, cells, traits):
     import jax
@@ -423,6 +447,24 @@ def test_gpu_moments(blocks, cells, traits):
         compare(
             np.concatenate(jax.device_get(tail)), reference(a, marker[:, :1], prepared, blocks)
         )
+        if cells == 128 and traits == 3:
+            # Force the direct kernel even with this small synthetic panel.
+            backend.direct_csr = True
+            half = marker.astype(np.float16)
+            for width in (128, 7):
+                slab = half[:, :width]
+                expected, _ = backend.compute(slab.astype(np.float32))
+                actual, keepalive = backend.compute(slab)
+                assert keepalive[1].dtype == torch.float32
+                np.testing.assert_array_equal(keepalive[1].cpu().numpy(), slab)
+                np.testing.assert_array_equal(
+                    np.concatenate(jax.device_get(actual)),
+                    np.concatenate(jax.device_get(expected)),
+                )
+            for bad in (np.nan, np.inf, -np.inf):
+                half[-1, -1] = bad
+                with pytest.raises(ValueError, match="Non-finite marker"):
+                    backend.compute(half)
     finally:
         jax.effects_barrier()
         backend.close()

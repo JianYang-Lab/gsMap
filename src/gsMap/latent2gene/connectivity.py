@@ -6,6 +6,7 @@ Implements the spatial → anchor → homogeneous neighbor finding algorithm
 import logging
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from functools import partial
 
 import anndata as ad
@@ -23,16 +24,45 @@ from gsMap.config import (
     HomogeneousSelectionMode,
     LatentToGeneConfig,
 )
+from gsMap.latent2gene.spatial_tiles import (
+    QueryGroups,
+    SpatialTiles,
+    has_frequent_ties,
+    query_tiles,
+)
 from gsMap.logging_config import is_interactive_output
 from gsMap.utils.cpu import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
 _CANDIDATE_BYTES = 256 * 1024**2
+_TILE_MIN_CANDIDATES = 64_000_000
+_TILE_QUERY_BYTES = 64 << 20
+
+
+def _prefetch_spatial_blocks(blocks):
+    """Build the next CPU search block while the GPU selects the current one."""
+    with ThreadPoolExecutor(1, thread_name_prefix="gsmap-candidates") as pool:
+        pending = pool.submit(next, blocks, None)
+        while (block := pending.result()) is not None:
+            pending = pool.submit(next, blocks, None)
+            yield block
+            del block
 
 
 def _query_spatial_tree(
-    tree, global_rows, coords, output, rows, offset, k, cpu_limit, *, query_groups=1
+    tree,
+    global_rows,
+    coords,
+    output,
+    rows,
+    offset,
+    k,
+    cpu_limit,
+    *,
+    query_groups=1,
+    tiles=None,
+    queries=None,
 ):
     """Fill a fixed-width neighbor slot, bounding temporary distance/index arrays."""
     if k == 0:
@@ -42,6 +72,10 @@ def _query_spatial_tree(
     lookup = np.empty(tree.n + 1, dtype=np.int32)
     lookup[:-1] = global_rows
     lookup[-1] = -1
+    if tiles is not None and queries is not None and 64 <= k <= min(tree.n, 512):
+        local = query_tiles(tree, tiles, queries, k)
+        output[rows, offset : offset + k] = lookup[local]
+        return
     batch = max(1, (64 << 20) // (k * 16 * query_groups))
     for start in range(0, len(rows), batch):
         selected = rows[start : start + batch]
@@ -126,6 +160,7 @@ def _spatial_neighbor_blocks(
     cross_slice_z_scale,
     *,
     max_bytes: int | None,
+    reserve_dispatch: bool = False,
 ) -> Iterator[tuple[int, np.ndarray, dict[int, np.ndarray]]]:
     """Bound only the query buffer. Trees always contain the entire eligible pool."""
     n_cells = len(coords)
@@ -161,6 +196,10 @@ def _spatial_neighbor_blocks(
         return
 
     cpu_limit = available_cpu_count()
+    # A saturated CPU team can stall the GPU launcher while prefetching.
+    # Leave small allocations alone: here the tree search dominates.
+    if reserve_dispatch and cpu_limit >= 8:
+        cpu_limit -= 1
     # If no slice_ids provided, perform standard 2D KNN
     if slice_ids is None:
         logger.info(f"No slice IDs provided, performing standard 2D KNN with k={k_central}")
@@ -339,40 +378,69 @@ def _spatial_neighbor_blocks(
         adj_slice_ids = [s[0] for s in slice_adjacent_mapping[slice_id]]
         logger.debug(f"Slice {slice_id} will search in adjacent slices: {adj_slice_ids}")
 
+    # Reuse the same compact tiles for many queries and many neighboring
+    # sections. Small searches cannot amortize a new Numba specialization.
+    tiles = {}
+    if (
+        coords.shape[1] == 3
+        and n_adjacent_slices
+        and 64 <= k_adjacent <= 512
+        and n_query_cells * total_neighbors_per_cell >= _TILE_MIN_CANDIDATES
+    ):
+        for sid, (tree, _) in slice_kdtrees.items():
+            if k_adjacent <= tree.n <= 65_536 and not has_frequent_ties(tree, k_adjacent):
+                tiles[sid] = SpatialTiles.from_tree(tree)
+
     def query_rows(candidates, start, stop, groups):
         """Fill a disjoint row view; trees and section choices remain global."""
         tree_threads = 1 if groups > 1 else cpu_limit
         block_coords = query_cell_coords[start:stop]
+        tile_limit = 0
+        if tiles:
+            width = max(k_adjacent, k_central if 64 <= k_central <= 512 else 0)
+            tile_limit = _TILE_QUERY_BYTES // (16 * groups * width)
         for slice_id, (tree, pool) in slice_kdtrees.items():
             rows = slice_to_query_cell_indices[slice_id]
             left, right = np.searchsorted(rows, [start, stop])
             if left == right:
                 continue
-            local_rows = rows[left:right] - start
-            _query_spatial_tree(
-                tree,
-                pool,
-                block_coords,
-                candidates,
-                local_rows,
-                0,
-                k_central,
-                tree_threads,
-                query_groups=groups,
-            )
-            for slot, (adjacent_id, _, _) in enumerate(slice_adjacent_mapping[slice_id]):
-                adjacent_tree, adjacent_pool = slice_kdtrees[adjacent_id]
+            # CPU output blocks can be larger than the query workspace.
+            # Batch only the queries so the neighbor slots and output block
+            # boundaries seen by the downstream selector stay unchanged.
+            group_size = tile_limit if tile_limit >= 128 else right - left
+            for lo in range(left, right, group_size):
+                local_rows = rows[lo : min(lo + group_size, right)] - start
+                queries = None
+                if tile_limit >= 128 and len(local_rows) >= 128:
+                    queries = QueryGroups.from_points(block_coords[local_rows])
                 _query_spatial_tree(
-                    adjacent_tree,
-                    adjacent_pool,
+                    tree,
+                    pool,
                     block_coords,
                     candidates,
                     local_rows,
-                    k_central + slot * k_adjacent,
-                    k_adjacent,
+                    0,
+                    k_central,
                     tree_threads,
                     query_groups=groups,
+                    tiles=tiles.get(slice_id),
+                    queries=queries,
                 )
+                for slot, (adjacent_id, _, _) in enumerate(slice_adjacent_mapping[slice_id]):
+                    adjacent_tree, adjacent_pool = slice_kdtrees[adjacent_id]
+                    _query_spatial_tree(
+                        adjacent_tree,
+                        adjacent_pool,
+                        block_coords,
+                        candidates,
+                        local_rows,
+                        k_central + slot * k_adjacent,
+                        k_adjacent,
+                        tree_threads,
+                        query_groups=groups,
+                        tiles=tiles.get(adjacent_id),
+                        queries=queries,
+                    )
 
     # Preserve each tree's requested k and tie ordering. For a wide 3D panel
     # reuse a bounded set of threads across section pairs instead of creating
@@ -459,7 +527,10 @@ def _find_homogeneous_spot_dual_embedding_batch_jit(
     ranking_score = jnp.where(eligible_neighbor_mask, ranking_score, -jnp.inf)
 
     # Step 5: Sort and Select
-    # Get indices of top scores
+    # XLA CPU has a much faster float32 top-k. Widen *after* rounding
+    # the scores, so ties, weights and the embedding storage stay unchanged.
+    if ranking_score.dtype == jnp.float16 and jax.default_backend() == "cpu":
+        ranking_score = ranking_score.astype(jnp.float32)
     # top_k resolves ties by lower candidate index, matching stable argsort.
     _, top_homo_idx = lax.top_k(ranking_score, min(homogeneous_neighbors, ranking_score.shape[1]))
     batch_idx = jnp.arange(batch_size)[:, None]
@@ -867,6 +938,16 @@ class ConnectivityMatrixBuilder:
         # Fixed-width per-section pools and global selection share one batched
         # kernel. For global selection the complete candidate set is one pool.
         per_slice = self.config.fix_cross_slice_homogenous_neighbors
+        # Share the candidate budget between the active and look-ahead
+        # blocks. CPU selection already uses the available search threads.
+        width = k_central + 2 * n_adjacent_slices * k_adjacent
+        prefetch = (
+            slice_ids is not None
+            and n_adjacent_slices > 0
+            and len(cell_indices) * width * 4 > _CANDIDATE_BYTES
+            and available_cpu_count() >= 4
+            and jax.default_backend() == "gpu"
+        )
         blocks = _spatial_neighbor_blocks(
             coords,
             slice_ids,
@@ -878,42 +959,46 @@ class ConnectivityMatrixBuilder:
             cross_slice_selection_mode,
             cross_slice_max_distance,
             cross_slice_z_scale,
-            max_bytes=_CANDIDATE_BYTES,
+            max_bytes=_CANDIDATE_BYTES // 2 if prefetch else _CANDIDATE_BYTES,
+            reserve_dispatch=prefetch,
         )
+        if prefetch:
+            blocks = _prefetch_spatial_blocks(blocks)
         output = None
-        for start, spatial_neighbors, _ in blocks:
-            stop = start + len(spatial_neighbors)
-            rows = cell_indices[start:stop]
-            selected = _find_homogeneous_3d_memory_efficient(
-                emb_niche_masked_jax=np.asarray(emb_niche[rows], dtype=np.float16),
-                emb_indv_masked_jax=np.asarray(emb_indv[rows], dtype=np.float16),
-                spatial_neighbors=spatial_neighbors,
-                all_emb_niche_norm_jax=all_emb_niche_norm_jax,
-                all_emb_indv_norm_jax=all_emb_indv_norm_jax,
-                num_homogeneous_per_slice=(
-                    self.config.homogeneous_neighbors
-                    if per_slice
-                    else self.config.total_homogeneous_neighbor_per_cell
-                ),
-                k_central=k_central if per_slice else spatial_neighbors.shape[1],
-                k_adjacent=k_adjacent if per_slice else 0,
-                n_adjacent_slices=n_adjacent_slices if per_slice else 0,
-                cell_embedding_similarity_threshold=self.config.cell_embedding_similarity_threshold,
-                spatial_domain_similarity_threshold=self.config.spatial_domain_similarity_threshold,
-                hard_niche_filter=(
-                    self.config.homogeneous_selection_mode
-                    == HomogeneousSelectionMode.HARD_NICHE_FILTER
-                ),
-                find_homogeneous_batch_size=self.find_homogeneous_batch_size,
-            )
-            if len(rows) == len(cell_indices):
-                return selected
-            if output is None:
-                output = tuple(
-                    np.empty((len(cell_indices), part.shape[1]), dtype=part.dtype)
-                    for part in selected
+        with closing(blocks):
+            for start, spatial_neighbors, _ in blocks:
+                stop = start + len(spatial_neighbors)
+                rows = cell_indices[start:stop]
+                selected = _find_homogeneous_3d_memory_efficient(
+                    emb_niche_masked_jax=np.asarray(emb_niche[rows], dtype=np.float16),
+                    emb_indv_masked_jax=np.asarray(emb_indv[rows], dtype=np.float16),
+                    spatial_neighbors=spatial_neighbors,
+                    all_emb_niche_norm_jax=all_emb_niche_norm_jax,
+                    all_emb_indv_norm_jax=all_emb_indv_norm_jax,
+                    num_homogeneous_per_slice=(
+                        self.config.homogeneous_neighbors
+                        if per_slice
+                        else self.config.total_homogeneous_neighbor_per_cell
+                    ),
+                    k_central=k_central if per_slice else spatial_neighbors.shape[1],
+                    k_adjacent=k_adjacent if per_slice else 0,
+                    n_adjacent_slices=n_adjacent_slices if per_slice else 0,
+                    cell_embedding_similarity_threshold=self.config.cell_embedding_similarity_threshold,
+                    spatial_domain_similarity_threshold=self.config.spatial_domain_similarity_threshold,
+                    hard_niche_filter=(
+                        self.config.homogeneous_selection_mode
+                        == HomogeneousSelectionMode.HARD_NICHE_FILTER
+                    ),
+                    find_homogeneous_batch_size=self.find_homogeneous_batch_size,
                 )
-            for target, part in zip(output, selected, strict=True):
-                target[start:stop] = part
-            del selected, spatial_neighbors
+                if len(rows) == len(cell_indices):
+                    return selected
+                if output is None:
+                    output = tuple(
+                        np.empty((len(cell_indices), part.shape[1]), dtype=part.dtype)
+                        for part in selected
+                    )
+                for target, part in zip(output, selected, strict=True):
+                    target[start:stop] = part
+                del selected, spatial_neighbors
         return output

@@ -238,6 +238,8 @@ def run_shared_chunks(
         # drain consumers, abort incomplete writers, close backends, close source.
         resources.callback(_wait_inflight, inflight)
         resources.enter_context(backend.thread_context())
+        if isinstance(source, SpatialLDChunkSource):
+            source.keep_half_markers = backend.keep_half_markers
         chunks = resources.enter_context(closing(_prefetched_chunks(source, config)))
         for i, chunk in enumerate(chunks):
             for writer in writers:

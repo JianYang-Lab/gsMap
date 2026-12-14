@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import shutil
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from gsMap.config import SpatialLDSCConfig
 from gsMap.latent2gene.marker_layout import marker_publish_hook, open_marker_obs_indices
 from gsMap.latent2gene.memmap_io import MemMapDense
 from gsMap.spatial_ldsc.data.sumstats import read_reference_sumstats
+from gsMap.utils.cpu import available_cpu_count
 from gsMap.utils.h5ad import read_h5ad_metadata
 
 logger = logging.getLogger("gsMap.spatial_ldsc.io")
@@ -518,7 +520,14 @@ def _read_file(file_path):
         raise
 
 
-def _read_w_ld(w_ld_dir):
+def _weight_chromosome(file):
+    x = _read_file(file)
+    if "CHR" in x.columns and "BP" in x.columns:
+        x = x.sort_values(by=["CHR", "BP"])
+    return x.drop(columns=["MAF", "CM", "Gene", "TSS", "CHR", "BP"], errors="ignore")
+
+
+def _read_w_ld(w_ld_dir, *, pool=None):
     """Read LD weights for all chromosomes."""
     suffix = ".l2.ldscore"
     w_file_pattern = str(Path(w_ld_dir) / "weights.")
@@ -534,25 +543,9 @@ def _read_w_ld(w_ld_dir):
             f"No LD score files found matching pattern: {w_file_pattern}*{suffix}* inside {w_ld_dir}"
         )
 
-    # Read and process each file
-    w_array = []
-    for file in chr_files:
-        x = _read_file(file)
-
-        # Sort if possible
-        if "CHR" in x.columns and "BP" in x.columns:
-            x = x.sort_values(by=["CHR", "BP"])
-
-        # Drop unnecessary columns
-        columns_to_drop = ["MAF", "CM", "Gene", "TSS", "CHR", "BP"]
-        columns_to_drop = [col for col in columns_to_drop if col in x.columns]
-        if columns_to_drop:
-            x = x.drop(columns=columns_to_drop)
-
-        w_array.append(x)
-
-    # Concatenate and set column names
-    w_ld = pd.concat(w_array, axis=0)
+    # map yields chromosome order, not completion order.
+    apply = map if pool is None else pool.map
+    w_ld = pd.concat(apply(_weight_chromosome, chr_files), axis=0)
     logger.info(f"Loaded {len(w_ld)} SNPs from LD weight files")
 
     # Set column names
@@ -563,6 +556,21 @@ def _read_w_ld(w_ld_dir):
     )
 
     return w_ld
+
+
+def _read_ld_inputs(config, path):
+    """Overlap independent gzip streams with the one HDF5 reader."""
+    workers = min(4, available_cpu_count(), getattr(config, "ldsc_read_workers", 1))
+    if workers <= 1:
+        weights = _read_w_ld(config.w_ld_dir)
+        matrix = ad.read_h5ad(path)
+    else:
+        with ThreadPoolExecutor(workers, thread_name_prefix="ldsc-reference") as pool:
+            future = pool.submit(ad.read_h5ad, path)
+            weights = _read_w_ld(config.w_ld_dir, pool=pool)
+            matrix = future.result()
+    weights.set_index("SNP", inplace=True)
+    return weights, matrix
 
 
 # ============================================================================
@@ -649,17 +657,23 @@ def load_common_resources(
     logger.info("Loading common resources...")
     log_memory_usage("before loading common resources")
 
-    # 1. Load weights
-    w_ld = _read_w_ld(config.w_ld_dir)
-    w_ld.set_index("SNP", inplace=True)
-
-    # 2. Load SNP-gene weight matrix
     logger.info(f"Loading SNP-gene weight matrix from {config.snp_gene_weight_adata_path}...")
-    snp_gene_weight_adata = ad.read_h5ad(config.snp_gene_weight_adata_path)
+    w_ld, snp_gene_weight_adata = _read_ld_inputs(config, config.snp_gene_weight_adata_path)
 
     # 3. Construct baseline LD from snp_gene_weight_adata
     baseline_ld = construct_baseline_ld_from_snp_gene_weights(snp_gene_weight_adata)
     logger.info(f"Constructed baseline LD from SNP-gene weights. Shape: {baseline_ld.shape}")
+
+    # Matched panels already have the same unique SNPs in matrix order.
+    # Keep one index instead of hashing and copying it for every trait.
+    if (
+        not config.additional_baseline_h5ad_path_list
+        and baseline_ld.index.is_unique
+        and baseline_ld.index.equals(w_ld.index)
+    ):
+        w_ld.index = baseline_ld.index
+        log_memory_usage("after loading common resources")
+        return baseline_ld, w_ld, snp_gene_weight_adata
 
     # 4. Find common SNPs between baseline and weights
     common_snps = baseline_ld.index.intersection(w_ld.index)
@@ -719,16 +733,10 @@ def load_common_resources_direct_ldscore(
     logger.info("Loading common resources (direct ldscore mode)...")
     log_memory_usage("before loading direct ldscore resources")
 
-    # 1. Load LD weights
-    w_ld = _read_w_ld(config.w_ld_dir)
-    w_ld.set_index("SNP", inplace=True)
-
     # 2. Load the pre-computed ldscore h5ad into memory. Chunks are cell-column
     # slices, which are fast in memory but strided (slow) reads from a backed file.
     logger.info(f"Loading pre-computed ldscore h5ad into memory: {config.ldscore_h5ad_path}")
-    ldscore_adata = ad.read_h5ad(
-        config.ldscore_h5ad_path,
-    )
+    w_ld, ldscore_adata = _read_ld_inputs(config, config.ldscore_h5ad_path)
     matrix = ldscore_adata.X
     matrix_bytes = (
         matrix.data.nbytes + matrix.indices.nbytes + matrix.indptr.nbytes
@@ -804,7 +812,6 @@ def prepare_trait_data(
         lambda_gc = np.median(sumstats.Z**2) / 0.4559364
     else:
         sumstats, n_max, lambda_gc = fast
-    sumstats.set_index("SNP", inplace=True)
 
     # Filter by chi-squared
     chisq_max = config.chisq_max
@@ -821,8 +828,11 @@ def prepare_trait_data(
     n_invalid_n = int((~valid_n).sum())
     if n_invalid_n:
         logger.warning(f"Dropping {n_invalid_n:,} SNPs with a missing or non-positive N")
-        sumstats = sumstats[valid_n]
-    sumstats = sumstats[sumstats.chisq < chisq_max]
+    sumstats = sumstats[valid_n & (sumstats.chisq.to_numpy() < chisq_max)]
+    # Only the fast reader's index contains reference offsets, and those
+    # refer to the original baseline only when its SNPs are unique.
+    reference_rows = sumstats.index.to_numpy()
+    sumstats = sumstats.set_index("SNP")
     logger.info(
         "Filtered to %d %sSNPs with chi^2 < %s",
         len(sumstats),
@@ -852,9 +862,7 @@ def prepare_trait_data(
     # order: the original matrix may have extra SNPs or a different order.
     matrix_index = snp_gene_weight_adata.obs_names
     if aligned and baseline_ld.index.equals(w_ld.index):
-        positions = baseline_ld.index.get_indexer(common_snps)
-        if (positions < 0).any():
-            raise ValueError("Reference GWAS rows are missing from the baseline LD index")
+        positions = reference_rows
         trait_baseline_ld = baseline_ld.iloc[positions]
         trait_w_ld = w_ld.iloc[positions]
         snp_positions = (

@@ -38,6 +38,11 @@ def test_aligned_batch_checks_memory_and_single_gpu(monkeypatch):
     assert not _use_aligned_gpu_batch(config, 2_000_000)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (7 << 30, 32 << 30))
     assert not _use_aligned_gpu_batch(config, 1_200_000)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _: "NVIDIA GeForce RTX 4060 Ti")
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (9 << 30, 16 << 30))
+    assert _use_aligned_gpu_batch(config, 1_200_000)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _: (8 << 30, 8 << 30))
+    assert not _use_aligned_gpu_batch(config, 1_200_000)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: pytest.fail("Unexpected CUDA probe"))
     config.ldsc_num_gpus = 2
     assert not _use_aligned_gpu_batch(config, 1_200_000)
