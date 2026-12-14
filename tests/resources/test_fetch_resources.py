@@ -133,6 +133,29 @@ class _StallingResponse(io.BytesIO):
         self.close()
 
 
+def test_catalog_retries_dns_failure_even_for_cached_data(tmp_path, monkeypatch):
+    from urllib.error import URLError
+
+    from tests.tools import fetch_resources
+
+    catalog = make_catalog(tmp_path)
+    destination = tmp_path / "extracted"
+    fetch(str(catalog), destination, ["toy"])
+    requests = []
+
+    def fake_open_url(url, timeout, headers=None):
+        requests.append(url)
+        if len(requests) == 1:
+            raise URLError("Name or service not known")
+        return io.BytesIO(catalog.read_bytes())
+
+    monkeypatch.setattr(fetch_resources, "open_url", fake_open_url)
+    monkeypatch.setattr(fetch_resources.time, "sleep", lambda _: None)
+    url = "https://example.invalid/catalog.json"
+    fetch(url, destination, ["toy"])
+    assert requests == [url, url]
+
+
 def test_download_resumes_after_a_stalled_read(tmp_path, monkeypatch):
     from tests.tools import fetch_resources
 

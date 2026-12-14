@@ -93,8 +93,12 @@ def fetch(catalog_location, destination, identifiers):
     if local.is_file():
         catalog = json.loads(local.read_text())
     else:
-        with open_url(catalog_location, timeout=60) as response:
-            catalog = json.load(response)
+        # A transient DNS or connection failure can occur before the first
+        # archive is requested, even when the data is already cached.
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "catalog.json"
+            download(catalog_location, path, attempts=3, timeout=60, pause=2)
+            catalog = json.loads(path.read_bytes())
     entries = catalog["resources"]
     catalog = {entry["id"]: entry for entry in entries}
     if len(catalog) != len(entries):
