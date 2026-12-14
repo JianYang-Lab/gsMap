@@ -230,11 +230,16 @@ Spatial LDSC batch size: 400 spots/chunk (auto: CPU)
 ```
 
 An explicit value such as `--spots-per-chunk-quick-mode 100` stays 100 on
-either device. GPU batches normally contain 100 spots. For shared LD with
-one to four traits on a single 32 GiB V100, gsMap can use 128 spots if at
-least 8 GiB are free and the standard weight matrix has at most 1.5 million
-SNPs. Direct LD scores, explicit JAX regression and multi-GPU runs keep the
-100-spot GPU default.
+either device. GPU batches normally contain 100 spots. gsMap automatically
+uses 128 spots when all of these conditions hold:
+
+- One V100 (32 GB) or RTX 4060 Ti (16 GB), with at least 8 GiB free.
+- Shared LD with one to four traits, using the SNP × gene weight matrix
+  with at most 1.5 million SNPs and two baseline annotations.
+- The regression backend is not explicitly set to JAX.
+
+Direct LD scores, other GPU models and multi-GPU runs keep the 100-spot
+GPU default.
 
 The optimized GPU regression uses mixed precision: the large reductions use
 32-bit floats, and the small jackknife systems are solved in 64-bit precision.
@@ -309,6 +314,10 @@ GWAS inputs. Start with the default group size before increasing it.
 
 ## Spatial LDSC throughput at a glance
 
+These measurements are from **September 2026**, before the 2.0.0b3
+optimizations. They show how throughput scaled with cores, GPUs and traits
+on a fixed workload, not the speedup from upgrading to 2.0.0b3.
+
 **Cell-traits/s** is the number of cell–trait associations completed per second
 (cells × traits / time). Dashed lines show **one trait (IQ)**; solid lines show
 **four traits together**. Higher is faster. Both tests use the same
@@ -328,7 +337,10 @@ A100, V100 and RTX 2080 Ti, 1–4 GPUs, **benchmark batch 100 per GPU**.
 
 Measured with node-local SSD, including loading and output writing but excluding
 initial staging and JIT warmup. These are throughput measurements, not full
-CLI startup times; actual speed depends on your data and hardware.
+CLI startup times; actual speed depends on your data and hardware. For a
+version comparison, use the same data, trait list, hardware and storage.
+Compare the full stage times in `run_manifest.json` separately from the
+`cell-traits/s` reported in the spatial LDSC log.
 
 {download}`Measurements and test details <_static/benchmarks/README.md>` ·
 {download}`Download CSV <_static/benchmarks/trait_scaling_measurements.csv>`

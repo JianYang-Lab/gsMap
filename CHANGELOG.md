@@ -5,6 +5,35 @@ Release notes on GitHub are generated from the section that matches each version
 
 <!-- release-notes-start -->
 
+## 2.0.0b3
+
+This beta speeds up gene specificity scoring, spatial LDSC and report generation.
+Existing CLI and Python workflows need no new flags.
+
+### Performance
+
+- Latent-to-gene ranks sparse expression matrices faster, narrows spatial
+  neighbor searches and reuses rank rows across scoring windows. Reads and
+  writes are optimized for both shared storage and local SSD scratch.
+- Shared spatial LDSC reuses small blocks of LD scores across traits on CPU
+  and reduces GPU regression overhead. Eligible single-GPU V100 (32 GB) and
+  RTX 4060 Ti (16 GB) runs now use 128 spots per batch automatically. Explicit
+  batch sizes are unchanged. Small floating-point differences are possible
+  between backends or batch sizes.
+- Reports reuse UMAP layouts when inputs match, overlap layout computation
+  with other work and reduce repeated marker reads and diagnostic plot rendering.
+
+### Fixes
+
+- Cauchy combination skips annotation or sample groups with no valid p-values
+  for a trait. It retains values exactly at the outlier cutoff, so singleton
+  groups and groups with identical scores no longer return zero spots and
+  p = 1 by mistake. To update affected results, rerun Cauchy combination and
+  rebuild the report from existing spatial LDSC results.
+- Diagnostic plots can reuse marker rendering on Matplotlib 3.11. The first
+  image is checked against the standard renderer before reusing the cache.
+- The README quick start uses the same lower-left origin as the E16.5 tutorial.
+
 ## 2.0.0b2
 
 Second beta of gsMap 2.0: faster interactive reports, and robustness fixes across

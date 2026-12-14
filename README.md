@@ -81,9 +81,9 @@ uv venv --python 3.13
 source .venv/bin/activate
 
 # Choose exactly one command.
-uv pip install "gsMap[cpu]==2.0.0b2" --torch-backend=cpu
-uv pip install "gsMap[cuda128]==2.0.0b2" --torch-backend=cu128
-uv pip install "gsMap[cuda130]==2.0.0b2" --torch-backend=cu130
+uv pip install "gsMap[cpu]==2.0.0b3" --torch-backend=cpu
+uv pip install "gsMap[cuda128]==2.0.0b3" --torch-backend=cu128
+uv pip install "gsMap[cuda130]==2.0.0b3" --torch-backend=cu130
 
 gsmap --version
 ```
@@ -110,13 +110,15 @@ gsmap quick-mode \
     --annotation "annotation" \
     --spatial-key "spatial" \
     --data-layer "count" \
+    --plot-origin lower \
     --trait-name "IQ" \
     --sumstats-file "example_data/example-traits/IQ.sumstats.gz"
 
 gsmap report-view results/mouse-e16-mosta/gsmap_web_report
 ```
 
-Follow the [2D and 3D tutorials](https://jianyang-lab.github.io/gsMap/3d_tutorial/human_gastrulation.html)
+See the [2D embryo tutorial](https://jianyang-lab.github.io/gsMap/2d_tutorial/mouse_embryo.html)
+or the [3D tutorials](https://jianyang-lab.github.io/gsMap/3d_tutorial/index.html)
 for complete examples. The
 [Customization Guide](https://jianyang-lab.github.io/gsMap/advanced_usage.html)
 explains how to use your own data, reference weights, embeddings and analysis settings.

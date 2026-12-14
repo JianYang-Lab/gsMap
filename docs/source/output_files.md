@@ -123,12 +123,12 @@ This directory contains the gene specificity scores (GSS) computed for each spot
 | File                             | Description                                                      |
 | -------------------------------- | ---------------------------------------------------------------- |
 | `concatenated_latent_adata.h5ad` | Combined H5AD with all samples                                   |
-| `ranks.dat`                      | Memory-mapped gene expression ranks (n_spots × n_genes, float16) |
-| `ranks.meta.json`                | Metadata for ranks array (shape, dtype)                          |
+| `ranks.dat`                      | Natural log of within-spot gene expression ranks (n_spots × n_genes, float16) |
+| `ranks.meta.json`                | Rank array shape, dtype and row mapping metadata when applicable |
 | `marker_scores.dat`              | Memory-mapped marker scores (n_spots × n_genes, float16)         |
 | `marker_scores.meta.json`        | Metadata for marker scores array                                 |
 | `marker_scores.obs_indices.dat`  | Marker-row to source-H5AD observation mapping (int64)            |
-| `mean_frac.parquet`              | Mean expression fraction per gene                                |
+| `mean_frac.parquet`              | Per-gene mean log rank (`G_Mean`) and fraction of spots expressing the gene (`frac`) |
 | `metadata.yaml`                  | Configuration and output paths                                   |
 
 ### Check GSS
@@ -218,6 +218,10 @@ This directory contains the cell-level trait association results from stratified
 | `p`           | float  | P-value (one-tailed)                         |
 | `neg_log10_p` | float  | -log10(p-value) for visualization            |
 
+If the regression produces a non-finite Z-score, both `p` and `neg_log10_p`
+are missing. This is not a p-value of 1. Cauchy combination excludes that
+spot only for the affected trait.
+
 ### Example
 
 ```text
@@ -252,8 +256,17 @@ This directory contains region-level and sample-level aggregated statistics.
 | `p_cauchy`        | float  | Cauchy combination p-value                              |
 | `p_median`        | float  | Median p-value across spots                             |
 | `top_95_quantile` | float  | 95th percentile of -log10(p)                            |
-| `sig_spots`       | int    | Number of significant spots (p < 0.05 after correction) |
-| `total_spots`     | int    | Total spots in this annotation                          |
+| `sig_spots`       | int    | Retained spots passing the Bonferroni threshold          |
+| `total_spots`     | int    | Spots retained for this trait and annotation after filtering |
+
+For each trait, groups with no valid p-values are omitted. Within each
+remaining group, gsMap removes scores above the median plus three times the
+interquartile range of −log10(p). Scores exactly at the cutoff are kept,
+including a single valid spot or a group of identical scores.
+
+The significance threshold is 0.05 divided by the number of spots with valid
+p-values for that trait before outlier filtering, across all samples for the
+aggregated CSV or within the sample for the per-sample CSV.
 
 ### Sample Cauchy CSV
 
