@@ -23,6 +23,7 @@ from gsMap.config.spatial_ldsc_config import (
 def test_spatial_ldsc_batch_default(config_type):
     config_fields = {field.name: field for field in fields(config_type)}
     assert config_fields["spots_per_chunk_quick_mode"].default is None
+    assert config_fields["ldsc_compute_workers"].default is None
 
 
 def test_aligned_batch_checks_memory_and_single_gpu(monkeypatch):
@@ -56,6 +57,12 @@ def test_python_batch_override():
 @pytest.mark.parametrize("command_name", ["spatial-ldsc", "quick-mode"])
 def test_cli_batch_default_and_override(command_name):
     command = get_command(app).commands[command_name]
+    workers = next(p for p in command.params if p.name == "ldsc_compute_workers")
+    with click.Context(command) as context:
+        assert workers.get_default(context) is None
+        assert workers.process_value(context, "24") == 24
+        with pytest.raises(click.BadParameter):
+            workers.process_value(context, "0")
     parameter = next(p for p in command.params if p.name == "spots_per_chunk_quick_mode")
     with click.Context(command) as context:
         assert parameter.get_default(context) is None

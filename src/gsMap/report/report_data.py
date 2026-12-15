@@ -68,7 +68,7 @@ from gsMap.report.visualize import (
 from gsMap.spatial_ldsc.data.loading import _load_marker_matrix
 from gsMap.spatial_ldsc.io import acquire_marker_scores_memmap
 from gsMap.utils.atomic_io import atomic_output, atomic_write_text
-from gsMap.utils.cpu import available_cpu_count
+from gsMap.utils.cpu import available_cpu_count as _available_cpu_count
 from gsMap.utils.h5ad import read_h5ad_metadata, read_obsm_rows, read_sampled_obs
 from gsMap.utils.matrix_io import pread_into, read_row_runs
 
@@ -132,16 +132,6 @@ def _cauchy_collection_signature(config, traits) -> dict:
                     }
                 )
     return {"version": CAUCHY_PAYLOAD_VERSION, "sources": sources}
-
-
-def _available_cpu_count() -> int:
-    """Return the CPU count assigned to this process, including under SLURM."""
-
-    count = available_cpu_count()
-    node_budget = os.environ.get("SLURM_CPUS_ON_NODE", "")
-    if node_budget.isdigit() and int(node_budget) > 0:
-        count = min(count, int(node_budget))
-    return count
 
 
 def _report_worker_count(report_config: QuickModeConfig, ceiling: int) -> int:
@@ -265,7 +255,9 @@ def prefetch_report_umap(config, *, n_traits: int, during_markers: bool = False)
     required = max(
         min(n_traits, getattr(config, "ldsc_gwas_workers", 1)),
         min(4, getattr(config, "ldsc_read_workers", 1)) + 1,
-        1 if getattr(config, "use_gpu", False) else getattr(config, "ldsc_compute_workers", 1),
+        1
+        if getattr(config, "use_gpu", False)
+        else (getattr(config, "ldsc_compute_workers", 1) or cpus),
     )
     if during_markers:
         # Keep room for the neighbor query, rank I/O and host compute pipeline.

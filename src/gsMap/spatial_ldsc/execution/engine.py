@@ -401,7 +401,7 @@ class SpatialLDSCEngine:
         and benchmarking (use with care — it can reintroduce the deadlock on few-core
         machines).
         """
-        configured = self.config.ldsc_compute_workers
+        configured = self.config.ldsc_compute_workers or 10
 
         forced = os.environ.get("GSMAP_LDSC_FORCE_COMPUTE_WORKERS")
         if forced is not None:

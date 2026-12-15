@@ -9,7 +9,10 @@ def available_cpu_count() -> int:
         count = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         count = os.cpu_count() or 1
-    task_cpus = os.environ.get("SLURM_CPUS_PER_TASK", "")
-    if task_cpus.isdigit() and int(task_cpus) > 0:
-        count = min(count, int(task_cpus))
+    # Some allocations expose the node's assigned CPU count but not -c.
+    # Neither value may expand the affinity mask of the current step.
+    for key in ("SLURM_CPUS_PER_TASK", "SLURM_CPUS_ON_NODE"):
+        limit = os.environ.get(key, "")
+        if limit.isdigit() and int(limit) > 0:
+            count = min(count, int(limit))
     return max(1, count)

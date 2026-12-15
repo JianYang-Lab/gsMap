@@ -17,6 +17,7 @@ from gsMap.config.gwas import load_gwas_mapping, normalize_gwas_mapping
 logger = logging.getLogger("gsMap.config")
 
 ALIGNED_GPU_BATCH_SIZE = 128
+MAX_LDSC_TRAIT_BATCH = 16
 
 
 def resolve_spatial_ldsc_batch_size(batch_size: int | None, platform: str) -> int:
@@ -74,7 +75,7 @@ class SpatialLDSCComputeConfig:
             help="Traits per regression group in shared-LD mode; all requested traits are "
             "processed, regardless of this group size.",
             min=1,
-            max=16,
+            max=MAX_LDSC_TRAIT_BATCH,
         ),
     ] = 4
 
@@ -101,6 +102,17 @@ class SpatialLDSCComputeConfig:
         ),
     ] = 10
 
+    ldsc_gwas_cache_dir: Annotated[
+        Path | None,
+        typer.Option(
+            help="Optional persistent directory for reuse of aligned GWAS rows across shared "
+            "spatial-LDSC runs. Use a private directory; cached rows include N and Z.",
+            file_okay=False,
+            dir_okay=True,
+            resolve_path=True,
+        ),
+    ] = None
+
     ldsc_gwas_workers: Annotated[
         int,
         typer.Option(
@@ -112,14 +124,15 @@ class SpatialLDSCComputeConfig:
     ] = 16
 
     ldsc_compute_workers: Annotated[
-        int,
+        int | None,
         typer.Option(
-            help="Requested CPU compute threads for the automatic moment backend, capped by "
-            "available cores and thread limits; regression workers in non-shared mode. "
-            "Does not select the number of GPUs.",
+            help="Compute threads for shared CPU moments, bounded by CPU affinity, Slurm "
+            "allocation and Numba limits. In non-shared mode this requests regression "
+            "workers. Does not select the number of GPUs.",
             min=1,
+            show_default="auto: available CPU threads; non-shared=10",
         ),
-    ] = 10
+    ] = None
 
     spots_per_chunk_quick_mode: Annotated[
         int | None,
@@ -474,7 +487,7 @@ def validate_spatial_ldsc_settings(config) -> None:
     if backend == "moments" and not get("ldsc_share_ld", True):
         raise ValueError("The moments backend requires ldsc_share_ld=True")
     num_gpus, trait_batch = get("ldsc_num_gpus", 1), get("ldsc_trait_batch_size", 1)
-    if num_gpus < 1 or not 1 <= trait_batch <= 16:
+    if num_gpus < 1 or not 1 <= trait_batch <= MAX_LDSC_TRAIT_BATCH:
         raise ValueError("ldsc_num_gpus must be positive; ldsc_trait_batch_size must be 1..16")
     if num_gpus > 1 and (not get("use_gpu", True) or not get("ldsc_share_ld", True)):
         raise ValueError("Multiple LDSC GPUs require use_gpu=True and ldsc_share_ld=True")

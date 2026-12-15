@@ -5,6 +5,18 @@ Release notes on GitHub are generated from the section that matches each version
 
 <!-- release-notes-start -->
 
+## Unreleased
+
+- Shared CPU spatial LDSC now streams LD tiles across regression batches
+  on eligible panels, including runs with more traits than the batch size.
+  Each trait keeps its own SNP selection, weights and jackknife blocks.
+- Shared CPU moment regression now uses the available CPU allocation by
+  default instead of requesting ten threads. Set `--ldsc-compute-workers`
+  to cap it. Non-shared execution keeps its previous default.
+- Repeated shared-LD runs can reuse aligned GWAS rows with the optional
+  `--ldsc-gwas-cache-dir`. This persistent cache contains N and Z values;
+  use a private directory. It is disabled by default.
+
 ## 2.0.0b3
 
 This beta speeds up gene specificity scoring, spatial LDSC and report generation.

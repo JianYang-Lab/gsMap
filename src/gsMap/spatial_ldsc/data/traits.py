@@ -22,7 +22,7 @@ def prepare_shared_trait_arrays(data: dict, *, name: str, filename: str, n_ref: 
         raise ValueError("Trait SNPs are missing from the LD reference")
     n = np.asarray(data["N"], dtype=np.float32)
     nbar = np.float32(data["Nbar"])
-    baseline = data["baseline_ld"].values.astype(np.float32) * n[:, None] / nbar
+    baseline = np.asarray(data["baseline_ld"], dtype=np.float32) * n[:, None] / nbar
     baseline = np.concatenate([baseline, np.ones((len(n), 1), dtype=np.float32)], axis=1)
     return dict(
         name=name,
@@ -70,7 +70,9 @@ def prepare_snp_data_for_blocks(data: dict, n_blocks: int) -> dict:
         if key in snp_keys and isinstance(value, np.ndarray | jnp.ndarray):
             truncated[key] = value[:n_snps_used]
         elif key == "baseline_ld":
-            truncated[key] = value.iloc[:n_snps_used]
+            truncated[key] = (
+                value[:n_snps_used] if isinstance(value, np.ndarray) else value.iloc[:n_snps_used]
+            )
         else:
             truncated[key] = value
 

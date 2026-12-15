@@ -75,8 +75,9 @@ Before starting the CLI or Python process, hide CUDA devices:
 export CUDA_VISIBLE_DEVICES=""
 ```
 
-Then choose CPU execution. This example uses up to **16 compute threads** for
-the default regression model. Use a count suitable for your allocated cores:
+For CPU execution, use `--no-gpu`. By default, shared CPU regression uses the
+cores available to the process. To reserve cores for other work, set a lower
+limit. This example caps regression at **16 compute threads**:
 
 ````{tab} CLI
 ```text
@@ -98,16 +99,12 @@ Set the environment before imports for a fully CPU-only run. For a GPU job,
 use a fresh shell without the CPU-only override and respect scheduler-assigned devices.
 ```
 
-The default CPU model uses a fused Numba backend. Its effective compute-thread
-count is capped by the requested workers, available CPU affinity, Numba's thread
-limit and the scheduler's CPU allocation when present. Reader and writer threads
-share those resources; this option is not a global thread limit for every library.
-With the standard two baseline annotations, gsMap can compute LD scores in
-small SNP tiles and reuse each tile across traits. This avoids holding a full
-SNP-by-spot batch in memory. If trait masks differ too much, the batch exceeds
-400 spots or the traits do not fit in one trait batch, gsMap uses the full
-shared product instead. Additional baseline annotations use the general JAX
-backend.
+The default CPU model uses Numba. The worker count is capped by CPU affinity,
+Slurm limits (`SLURM_CPUS_PER_TASK`, `SLURM_CPUS_ON_NODE`) and Numba's thread
+limit. Check **Shared CPU moment
+workers** in the log. This is a compute limit, not a global limit on reader,
+writer or library threads. If a scheduler does not expose your allocation,
+set the limit explicitly.
 
 ### Multiple GPUs on one node
 
@@ -209,10 +206,11 @@ can coexist. This is a disk-size estimate, not a peak-RAM estimate.
 | `--spots-per-chunk-quick-mode` | Automatic: **CPU 400, GPU 100 or 128** | Cells per compute chunk, per device. An explicit positive value overrides automatic selection.                                   |
 | `--ldsc-read-workers`          | `10`                            | Shared-LD input prefetch uses at most four readers for NumPy/memmap input and one for shared file handles.                       |
 | `--ldsc-gwas-workers`          | `16`                            | Concurrent GWAS preparation, capped at 16 files in flight and available CPU cores. Use fewer workers to reduce temporary memory. |
-| `--ldsc-compute-workers`       | `10`                            | Requested compute threads for the default CPU model; use the cores allocated to your run.                                        |
+| `--ldsc-gwas-cache-dir`        | Disabled                        | Reuse aligned GWAS rows across projects that use the same summary statistics and SNP order. Use a private directory.           |
+| `--ldsc-compute-workers`       | Automatic (non-shared: 10)      | Cap shared CPU regression threads or request workers for non-shared mode.                                                       |
 | `--ldsc-trait-batch-size`      | `4`                             | Traits processed together within a shared-LD chunk; range 1–16. Not a limit on the total number of traits.                       |
 | `--ldsc-num-gpus`              | `1`                             | GPUs used for spatial LDSC on one node.                                                                                          |
-| `--ldsc-share-ld`              | Enabled                         | Reuse each LD-score chunk across all requested traits.                                                                           |
+| `--ldsc-share-ld`              | Enabled                         | Read each marker-score chunk once and share LD calculations across traits.                                                      |
 | `--ldsc-regression-backend`    | `auto`                          | Optimize the common model automatically; retain general JAX support for other designs.                                           |
 
 ### How the automatic batch size is displayed
@@ -295,10 +293,15 @@ Paths are relative to the YAML file. Pass `--sumstats-config-file` (Python:
 `sumstats_config_file`) instead of `--trait-name` and `--sumstats-file`.
 The complete association command is below.
 
-For each cell chunk, gsMap reads GSS once, constructs SNP × cell LD scores
-once, then runs the requested GWAS regressions in small trait groups. The
-default group size is four: a file with 127 traits processes **all 127**, not
-only the first four. Output writing overlaps computation.
+gsMap reads each GSS chunk once and processes **all requested traits**.
+For example, 100 traits at the default batch size of four normally require
+25 regression batches. Output writing overlaps computation.
+
+On CPU, the common model streams small LD-score tiles for large panels
+with ordered SNPs. Several adjacent regression batches can reuse the same
+tile, even when the trait count exceeds `--ldsc-trait-batch-size`. Groups
+with very different SNP coverage may split further. Small panels or unordered
+mappings use a shared LD-score matrix instead.
 
 Only reusable computation is shared. Each trait keeps its own retained SNPs,
 sample sizes, regression weights and jackknife blocks; the GWAS are not pooled
@@ -310,26 +313,59 @@ The common model (spatial GSS LD score, base, all-gene and intercept) benefits
 from gene-space initialization and fused regression statistics. Extra baseline
 annotations use the general backend automatically. Trait grouping bounds
 temporary regression workspaces, but host memory still grows with prepared
-GWAS inputs. Start with the default group size before increasing it.
+GWAS inputs. Start with the defaults. If you change the batch size, compare
+sustained cell-traits/s and peak memory on the same inputs.
+
+### Reuse GWAS inputs across projects
+
+If you analyze several spatial datasets with the same GWAS, add
+`--ldsc-gwas-cache-dir private/gwas-cache` to each shared-LD command
+(Python: `ldsc_gwas_cache_dir="private/gwas-cache"`). Use the same
+directory across runs. Leave this option unset for a one-off analysis.
+
+- The first run saves matched rows for supported tab-separated GWAS on
+  an aligned reference. Subsequent runs check the source file's path and
+  metadata and the ordered reference SNP IDs. Keep the original files available.
+- gsMap reapplies SNP filters, sample-size scaling, current LD weights and
+  jackknife blocks on every run. Other input layouts use the regular reader.
+- Unlike `--memmap-tmp-dir` for temporary working files, this cache persists
+  and includes sample sizes and Z scores. Keep it private. You can remove its
+  `gsmap_gwas_v1/` subdirectory when no jobs are using it.
 
 ## Spatial LDSC throughput at a glance
 
-These measurements are from **September 2026**, before the 2.0.0b3
-optimizations. They show how throughput scaled with cores, GPUs and traits
-on a fixed workload, not the speedup from upgrading to 2.0.0b3.
-
 **Cell-traits/s** is the number of cell–trait associations completed per second
-(cells × traits / time). Dashed lines show **one trait (IQ)**; solid lines show
-**four traits together**. Higher is faster. Both tests use the same
+(cells × traits / time). Higher is faster. Compare runs with the same inputs,
+hardware, storage and timing boundaries.
+
+### CPU: 100 traits in one run
+
+For **66,946 spots × 100 GWAS**, doubling the allocation from 16 to 32 CPU
+cores nearly halved the spatial LDSC time (234 → 121 seconds). At 64 and
+128 cores, it took 74 and 46 seconds. For many independent samples, try
+32 cores per job first. For one large sample, more cores can reduce latency
+at the cost of more total CPU hours.
+
+These December 2026 measurements include reference loading, GWAS preparation,
+regression and writing results. Each allocation ran once on AMD EPYC 9755
+with network storage, no SSD staging or persistent GWAS cache, 400 spots per
+chunk and four traits per solve. See the
+{download}`100-trait measurements <_static/benchmarks/cpu_100_traits.csv>`.
+
+### Earlier benchmarks: one and four traits
+
+The plots below use a different workload and timing window. They were measured
+in **September 2026**, before the 2.0.0b3 optimizations. Dashed lines show
+**one trait (IQ)**; solid lines show **four traits together**. Both tests use the same
 **1,000,037 HESTA CS20 cells**.
 
-### CPU
+#### CPU
 
 AMD EPYC, 1–32 physical cores, **default batch 400**.
 
 ![CPU spatial LDSC throughput: one versus four traits, 1–32 cores, default batch 400](_static/benchmarks/cpu_trait_scaling.png)
 
-### GPU
+#### GPU
 
 A100, V100 and RTX 2080 Ti, 1–4 GPUs, **benchmark batch 100 per GPU**.
 

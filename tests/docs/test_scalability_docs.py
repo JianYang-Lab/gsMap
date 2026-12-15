@@ -505,6 +505,26 @@ def test_scalability_measurements_and_units():
     assert "auto: CPU=400, GPU=100" in text
 
 
+def test_cpu_many_trait_api_measurements():
+    filename = "_static/benchmarks/cpu_100_traits.csv"
+    assert filename in guide()
+    with (SOURCE / filename).open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert [int(row["cores"]) for row in rows] == [16, 32, 64, 128]
+    for row in rows:
+        assert int(row["spots"]) == 66_946
+        assert int(row["matching_files"]) == int(row["traits"]) == 100
+        assert int(row["trait_batch"]) == 4
+        assert int(row["spot_batch"]) == 400
+        prepare = float(row["trait_preparation_seconds"])
+        shared = float(row["shared_seconds"])
+        elapsed = float(row["api_seconds"])
+        assert prepare > 0
+        assert shared > 0
+        assert prepare + shared < elapsed
+        assert float(row["cell_trait_s"]) == pytest.approx(66_946 * 100 / elapsed, abs=0.01)
+
+
 def test_single_multi_trait_measurements_and_simple_view():
     import numpy as np
     from docs.tools.plot_trait_scalability import validate_coverage

@@ -3,6 +3,25 @@
 These files support the Performance and scalability guide. They contain only
 aggregate timing and numerical-validation statistics, not GWAS or cell-level data.
 
+## CPU: 100 traits per spatial LDSC call
+
+- `cpu_100_traits.csv`, 2026-12-15. Shared CPU moment backend with grouped
+  streaming and automatic worker selection, following 2.0.0b3. One run per
+  allocation on different AMD EPYC 9755 nodes (one hardware thread per core).
+- Same 66,946 spots, 100 GWAS, 1,083,673 union SNPs, 15,768 genes and 200
+  jackknife blocks. Network storage; no local staging or persistent GWAS cache.
+  The system file cache was not flushed. Each run used 16 GWAS readers, four
+  marker readers, 400 spots per chunk and four traits per regression group.
+- `api_seconds` measures the spatial LDSC call, including reference loading,
+  trait preparation, regression and output. `trait_preparation_seconds` and
+  `shared_seconds` are parts of this time, not additional costs. The latter
+  includes regression setup, marker input and output writing. Excludes process
+  startup, scheduling, upstream marker generation and subsequent validation.
+- `cell_trait_s` is spots × traits / `api_seconds`. `matching_files` counts
+  decompressed trait CSVs whose SHA-256 matched the reference. All 100
+  matched at every allocation. Do not compare these rates directly with the
+  earlier HESTA plots: their inputs and timing boundaries differ.
+
 ## Single-trait / four-trait sweeps (current figures)
 
 - Date: 2026-09-13. Frozen implementation under test:

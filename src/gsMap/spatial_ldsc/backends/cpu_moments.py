@@ -1,14 +1,33 @@
 """CPU four-column LDSC moments with bounded parallel jackknife solves."""
 
+import logging
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from math import prod
+from threading import Lock
+
 import numpy as np
 from numba import config as numba_config
 from numba import get_num_threads, njit, prange, set_num_threads
 
+from gsMap.config.spatial_ldsc_config import MAX_LDSC_TRAIT_BATCH
 from gsMap.spatial_ldsc.backends.cpu_sparse import available_cpu_count
 from gsMap.spatial_ldsc.backends.moment_design import gene_hsq, prepare_moment_design
 
+logger = logging.getLogger(__name__)
 _MAX_TILE_CELLS = 400
+_MOMENT_BUFFER_BYTES = 256 << 20
+_BYTES_PER_BLOCK = 14 * np.dtype(np.float64).itemsize  # per trait and spot
 _TILE_ROWS = 512
+
+
+@njit(nogil=True, cache=True)
+def _all_finite(marker):
+    """Check the contiguous marker once, without a marker-sized boolean temporary."""
+    valid = True
+    for i in range(marker.size):
+        valid &= np.isfinite(marker.flat[i])
+    return valid
 
 
 @njit(inline="always")
@@ -125,13 +144,16 @@ def _add_rows(acc, spatial, positions, features, nbar, hsq, offset, trait, begin
 @njit(nogil=True, parallel=True, cache=True)
 def accumulate_partial(spatial, positions, lengths, features, nbar, hsq, n_blocks, partial=128):
     n_cells = spatial.shape[1]
+    if n_cells > _MAX_TILE_CELLS:
+        raise ValueError("LD batch exceeds the CPU tile width")
     traits = len(lengths)
     terms = np.zeros((traits, n_blocks, 14, n_cells), np.float64)
     for task in prange(traits * n_blocks):
         trait = task // n_blocks
         block = task % n_blocks
         block_size = lengths[trait] // n_blocks
-        acc = np.empty((14, n_cells), np.float32)
+        # A runtime row stride disables SIMD in the unrolled spot loop.
+        acc = np.empty((14, _MAX_TILE_CELLS), np.float32)
         for lo in range(block * block_size, (block + 1) * block_size, partial):
             for f in range(14):
                 for c in range(n_cells):
@@ -177,38 +199,55 @@ def coefficient(v):
     return (u - b * x1 - c * x2 - d * x3) / a
 
 
-@njit(nogil=True, parallel=True, cache=True, error_model="numpy")
-def solve_parallel(terms, nbar):
+@njit(nogil=True, cache=True, error_model="numpy")
+def _solve_group(terms, nbar, out):
+    """Vectorize across independent spots; preserve block order in both passes."""
     traits, blocks, _, cells = terms.shape
-    out = np.empty((traits, cells, 2), np.float64)
-    for task in prange(traits * cells):
-        t = task // cells
-        c = task % cells
-        total = np.zeros(14, np.float64)
-        deleted = np.empty(14, np.float64)
+    for t in range(traits):
+        total = np.zeros((14, cells), np.float64)
+        mean = np.zeros(cells, np.float64)
+        ss = np.zeros(cells, np.float64)
         for b in range(blocks):
             for k in range(14):
-                total[k] += terms[t, b, k, c]
-        full = coefficient(total)
-        mean = 0.0
-        ss = 0.0
+                for c in range(cells):
+                    total[k, c] += terms[t, b, k, c]
         for b in range(blocks):
-            for k in range(14):
-                deleted[k] = total[k] - terms[t, b, k, c]
-            val = coefficient(deleted)
-            delta = val - mean
-            mean += delta / (b + 1)
-            ss += delta * (val - mean)
-        out[t, c, 0] = (blocks * full - (blocks - 1) * mean) / nbar[t]
-        out[t, c, 1] = np.sqrt(ss * (blocks - 1) / blocks) / nbar[t]
-    return out
+            for c in range(cells):
+                # Constant field indices avoid a per-spot array allocation and
+                # keep the Cholesky solve inside the vectorized loop.
+                val = coefficient(
+                    (
+                        total[0, c] - terms[t, b, 0, c],
+                        total[1, c] - terms[t, b, 1, c],
+                        total[2, c] - terms[t, b, 2, c],
+                        total[3, c] - terms[t, b, 3, c],
+                        total[4, c] - terms[t, b, 4, c],
+                        total[5, c] - terms[t, b, 5, c],
+                        total[6, c] - terms[t, b, 6, c],
+                        total[7, c] - terms[t, b, 7, c],
+                        total[8, c] - terms[t, b, 8, c],
+                        total[9, c] - terms[t, b, 9, c],
+                        total[10, c] - terms[t, b, 10, c],
+                        total[11, c] - terms[t, b, 11, c],
+                        total[12, c] - terms[t, b, 12, c],
+                        total[13, c] - terms[t, b, 13, c],
+                    )
+                )
+                delta = val - mean[c]
+                mean[c] += delta / (b + 1)
+                ss[c] += delta * (val - mean[c])
+        for c in range(cells):
+            full = coefficient(total[:, c])
+            out[t, c, 0] = (blocks * full - (blocks - 1) * mean[c]) / nbar[t]
+            out[t, c, 1] = np.sqrt(ss[c] * (blocks - 1) / blocks) / nbar[t]
 
 
-def _plan_streaming(design, n_rows, n_blocks, workers, trait_batch, indptr=None):
+def _plan_streaming(design, n_rows, n_blocks, workers, indptr=None):
     """Give each worker whole jackknife blocks, balancing sparse and regression work."""
     lengths = design["lengths"]
-    if n_rows < 65_536 or len(lengths) > trait_batch or n_blocks < workers:
+    if n_rows < 65_536:
         return None
+    workers = min(workers, n_blocks)
     first = np.full(n_blocks, n_rows, dtype=np.int64)
     end = np.zeros(n_blocks, dtype=np.int64)
     for positions, size in zip(design["positions"], lengths, strict=True):
@@ -234,10 +273,10 @@ def _plan_streaming(design, n_rows, n_blocks, workers, trait_batch, indptr=None)
 
     first = first[boundaries[:-1]]
     end = end[boundaries[1:] - 1]
-    # Very different trait masks could repeatedly compute the same LD rows.
-    # Prefer the full shared product for those panels or unbalanced tasks.
+    # Tasks from subsequent groups fill the idle slots even if a particular
+    # block is longer. Only abandon tiling for excessive *total* overlap.
     spans = end - first
-    if spans.sum() > 1.15 * n_rows or spans.max() * workers > 1.5 * n_rows:
+    if spans.sum() > 1.5 * n_rows:
         return None
     return np.column_stack((boundaries[:-1], boundaries[1:], first, end))
 
@@ -275,110 +314,282 @@ def sparse_out(indptr, indices, values, marker, out):
         _fill_ld_tile(indptr, indices, values, marker, out[start:end], start, end)
 
 
-@njit(nogil=True, parallel=True, cache=True)
+@njit(cache=True, nogil=True, error_model="numpy")
 def _stream_moments(
-    indptr, indices, values, marker, positions, lengths, features, nbar, hsq, blocks, plan
+    indptr,
+    indices,
+    values,
+    marker,
+    positions,
+    lengths,
+    features,
+    nbar,
+    hsq,
+    blocks,
+    plan,
+    terms,
+    task,
 ):
-    """Stream a bounded SNP tile through all traits sharing a block range."""
+    """One GIL-free task owns complete, disjoint jackknife blocks for a trait group."""
     cells = marker.shape[1]
-    if cells > _MAX_TILE_CELLS:
-        raise ValueError("Marker batch exceeds the CPU tile width")
     traits = len(lengths)
-    terms = np.zeros((traits, blocks, 14, cells), np.float64)
-    for task in prange(len(plan)):
-        left, right, first, last = plan[task]
-        cursor = np.empty(traits, np.int64)
+    if cells > _MAX_TILE_CELLS or traits > MAX_LDSC_TRAIT_BATCH:
+        raise ValueError("CPU moment group exceeds tile capacity")
+    left, right, first, last = plan[task]
+    # Workers first-touch their own pages; no serial memset before dispatch.
+    terms[:, left:right].fill(0.0)
+    cursor = np.empty(traits, np.int64)
+    for t in range(traits):
+        cursor[t] = left * (lengths[t] // blocks)
+    tile = np.empty((_TILE_ROWS, cells), np.float32)
+    # Keep all three extents constant. A runtime trait count here disables
+    # vectorization of the inner spot loop on both AVX2 and AVX-512.
+    scratch = np.empty((MAX_LDSC_TRAIT_BATCH, 14, _MAX_TILE_CELLS), np.float32)
+    scratch[:traits].fill(np.float32(0))
+    for offset in range(first, last, _TILE_ROWS):
+        limit = min(offset + _TILE_ROWS, last)
+        _fill_ld_tile(indptr, indices, values, marker, tile, offset, limit)
         for t in range(traits):
-            cursor[t] = left * (lengths[t] // blocks)
-        tile = np.empty((_TILE_ROWS, cells), np.float32)
-        # Fixed stride lets LLVM vectorize this reduction, including short tails.
-        scratch = np.zeros((traits, 14, _MAX_TILE_CELLS), np.float32)
-        for offset in range(first, last, _TILE_ROWS):
-            limit = min(offset + _TILE_ROWS, last)
-            _fill_ld_tile(indptr, indices, values, marker, tile, offset, limit)
-            for t in range(traits):
-                size = lengths[t] // blocks
-                start = cursor[t]
-                finish = start + np.searchsorted(positions[t, start : right * size], limit)
-                while start < finish:
-                    block = start // size
-                    # The reference reduces 128 consecutive float32 terms,
-                    # then adds them to float64. Tile edges must not change
-                    # where a partial sum ends, even across missing SNPs.
-                    boundary = min((block + 1) * size, start + 128 - (start % size) % 128)
-                    end = min(boundary, finish)
-                    _add_rows(
-                        scratch[t], tile, positions, features, nbar, hsq, offset, t, start, end
-                    )
-                    if end == boundary:
-                        for f in range(14):
-                            for c in range(cells):
-                                terms[t, block, f, c] += np.float64(scratch[t, f, c])
-                                scratch[t, f, c] = np.float32(0)
-                    start = end
-                cursor[t] = finish
-    return terms
+            size = lengths[t] // blocks
+            start = cursor[t]
+            finish = start + np.searchsorted(positions[t, start : right * size], limit)
+            while start < finish:
+                block = start // size
+                # The reference reduces 128 consecutive float32 terms,
+                # then adds them to float64. Tile edges must not change
+                # where a partial sum ends, even across missing SNPs.
+                boundary = min((block + 1) * size, start + 128 - (start % size) % 128)
+                end = min(boundary, finish)
+                _add_rows(scratch[t], tile, positions, features, nbar, hsq, offset, t, start, end)
+                if end == boundary:
+                    for f in range(14):
+                        for c in range(cells):
+                            terms[t, block, f, c] += np.float64(scratch[t, f, c])
+                            scratch[t, f, c] = np.float32(0)
+                start = end
+            cursor[t] = finish
+
+
+def _traits_per_ld_tile(count, batch, threads, n_blocks, chunk_width=_MAX_TILE_CELLS):
+    """Reuse one sparse projection for nearby groups, keeping each solve bounded."""
+    if count < MAX_LDSC_TRAIT_BATCH:
+        return batch
+    # Narrow batches (100 spots rounded up to 16 lanes) leave space to
+    # share more traits. Wide pools otherwise need more independent tasks.
+    target = 16 if threads <= 32 or chunk_width <= 112 else 8
+    depth = 3 if threads <= 32 else 6
+    limit = _MOMENT_BUFFER_BYTES // (depth * 100 * n_blocks * _BYTES_PER_BLOCK)
+    return batch * max(1, min(target, limit, MAX_LDSC_TRAIT_BATCH) // batch)
+
+
+def _workspace_plan(count, tile_traits, threads, n_blocks, chunk_width):
+    """Return the projection queue depth and column strip width within the RAM cap."""
+    slots = _MOMENT_BUFFER_BYTES // (min(count, tile_traits) * n_blocks * _BYTES_PER_BLOCK)
+
+    def strip(depth):
+        capacity = slots // depth
+        aligned = capacity // 16 * 16
+        # If the complete batch fits, don't peel a tiny tail just for alignment.
+        if aligned < chunk_width <= capacity:
+            return chunk_width
+        return min(_MAX_TILE_CELLS, aligned or max(1, capacity))
+
+    # Reserve room for a 100-spot strip per projection where possible.
+    depth = min(6 if threads > 32 else 3, max(1, slots // 100))
+    width = strip(depth)
+    if depth == 6 and slots >= 700 and count > depth * tile_traits:
+        # Keep a seventh projection in flight to hide the final solve.
+        # On wide pools allow narrower strips but no extra passes.
+        narrower = strip(depth + 1)
+        if narrower >= chunk_width or (
+            threads > 96 and (chunk_width - 1) // width == (chunk_width - 1) // narrower
+        ):
+            return depth + 1, narrower
+    return depth, width
 
 
 class CPUMomentRegression:
-    """Synchronous shared-LD backend; buffers never escape to asynchronous users."""
+    """Stream complete blocks from adjacent batches through one CPU worker pool."""
 
-    def __init__(self, sparse, prepared, n_blocks, threads=1, trait_batch=4):
+    def __init__(self, sparse, prepared, n_blocks, threads=None, trait_batch=4, spot_batch=None):
+        if not 1 <= trait_batch <= MAX_LDSC_TRAIT_BATCH:
+            raise ValueError(f"trait_batch must be 1..{MAX_LDSC_TRAIT_BATCH}")
         self.sparse = sparse
-        self.design = prepare_moment_design(sparse, prepared, n_blocks)
         self.n_blocks = n_blocks
-        self.threads = max(1, min(threads, numba_config.NUMBA_NUM_THREADS, available_cpu_count()))
+        budget = min(numba_config.NUMBA_NUM_THREADS, available_cpu_count())
+        self.threads = budget if threads is None else max(1, min(threads, budget))
+        self.design = prepare_moment_design(sparse, prepared, n_blocks, workers=self.threads)
         self.trait_batch = trait_batch
-        self._tile_plan = _plan_streaming(
-            self.design, sparse.shape[0], n_blocks, self.threads, trait_batch, sparse.indptr
+        chunk_width = min(spot_batch or _MAX_TILE_CELLS, _MAX_TILE_CELLS)
+        self.tile_traits = _traits_per_ld_tile(
+            len(prepared), trait_batch, self.threads, n_blocks, chunk_width
         )
+        self.max_pending_groups, self._stripe_width = _workspace_plan(
+            len(prepared), self.tile_traits, self.threads, n_blocks, chunk_width
+        )
+        self._tile_plan = self._plan_groups()
+        if self._tile_plan is not None:
+            logger.info(
+                "Streaming CPU moments: %d traits in %d projection groups "
+                "(up to %d traits/projection, %d traits/solve, %d groups in flight)",
+                len(prepared),
+                len(self._tile_plan),
+                self.tile_traits,
+                self.trait_batch,
+                self.max_pending_groups,
+            )
+        else:
+            logger.info("Materialized CPU moments: small SNP panel or unordered SNP mapping")
+        self._pending = deque()
+        self._pool = None
         self.output = None
 
+    def _plan_groups(self):
+        p, a = self.design, self.sparse
+        # With several groups outstanding, keep roughly two tasks per core
+        # in the queue. Avoid serial dispatch of hundreds of tiny tasks.
+        waves = (2 * self.threads + self.max_pending_groups - 1) // self.max_pending_groups
+        tasks = min(self.threads, max(32, (waves + 7) // 8 * 8))
+
+        # A highly divergent pair of SNP masks can make the union of each
+        # block much larger than its members. Split only the affected group;
+        # a single ordered trait never has overlapping block spans.
+        def plan_group(start, stop):
+            group = slice(start, stop)
+            subset = {k: p[k][group] for k in ("positions", "lengths")}
+            plan = _plan_streaming(subset, a.shape[0], self.n_blocks, tasks, a.indptr)
+            if plan is not None:
+                plans.append((group, plan))
+                return True
+            if stop - start == 1 or a.shape[0] < 65_536:
+                return False
+            # Split at an original group boundary before splitting a solve.
+            mid = (start + stop) // 2
+            if stop - start > self.trait_batch:
+                mid = start + max(1, (mid - start) // self.trait_batch) * self.trait_batch
+            return plan_group(start, mid) and plan_group(mid, stop)
+
+        plans = []
+        count = len(p["lengths"])
+        for start in range(0, count, self.tile_traits):
+            if not plan_group(start, min(count, start + self.tile_traits)):
+                return None
+        return plans
+
     def compute(self, marker):
+        """Synchronous entry point for a standalone batch."""
+        return self.submit(marker).to_host()
+
+    def submit(self, marker):
+        """Keep the caller's marker alive and read-only until its batch completes."""
+        from gsMap.spatial_ldsc.backends.regression import RegressionBatch
+
         marker = np.ascontiguousarray(marker, dtype=np.float32)
         if marker.ndim != 2 or marker.shape[0] != self.sparse.shape[1] or marker.shape[1] < 1:
             raise ValueError("Marker dimensions do not match SNP-gene matrix")
-        if not np.isfinite(marker).all():
+        if not _all_finite(marker):
             raise ValueError("Non-finite marker scores")
-        old = get_num_threads()
-        try:
-            set_num_threads(self.threads)
-            a = self.sparse
-            p = self.design
-            h = gene_hsq(p, marker)
-            if self._tile_plan is not None and marker.shape[1] <= _MAX_TILE_CELLS:
-                self.output = None
-                terms = _stream_moments(
-                    a.indptr,
-                    a.indices,
-                    a.data,
-                    marker,
-                    p["positions"],
-                    p["lengths"],
-                    p["features"],
-                    p["nbar"],
-                    h,
-                    self.n_blocks,
-                    self._tile_plan,
+        p = self.design
+        h = gene_hsq(p, marker)
+        result = np.empty((len(p["lengths"]), marker.shape[1], 2), np.float64)
+
+        # Preserve the initializer's full-width matrix product. Split only
+        # independent spot columns, never a trait's SNP reductions.
+        def stripes():
+            width = self._stripe_width if self._tile_plan is not None else _MAX_TILE_CELLS
+            for start in range(0, marker.shape[1], width):
+                cols = slice(start, start + width)
+                yield (
+                    np.ascontiguousarray(marker[:, cols]),
+                    np.ascontiguousarray(h[:, cols]),
+                    result[:, cols],
                 )
-                result = solve_parallel(terms, p["nbar"]).transpose(0, 2, 1)
-            else:
-                result = self._materialized_regression(marker, h)
-            if not np.isfinite(result).all() or np.any(result[:, 1] <= 0):
-                from gsMap.spatial_ldsc.backends.regression import invalid_moments_error
 
-                raise invalid_moments_error(result)
-            return result
-        finally:
-            set_num_threads(old)
+        futures = []
+        if self._tile_plan is not None:
+            if self._pool is None:
+                self._pool = ThreadPoolExecutor(
+                    max_workers=self.threads, thread_name_prefix="ldsc-cpu"
+                )
+            for x, init, out in stripes():
+                for group, plan in self._tile_plan:
+                    # The solve publishes only beta/SE to out, so once its
+                    # last block returns the moment scratch can be recycled
+                    # even if the result itself is still in the writer queue.
+                    reuse = len(self._pending) >= self.max_pending_groups
+                    buffer = self._drain_group() if reuse else None
+                    shape = (group.stop - group.start, self.n_blocks, 14, x.shape[1])
+                    size = prod(shape)
+                    if buffer is None or buffer.size < size:
+                        buffer = np.empty(size, np.float64)
+                    terms = buffer[:size].reshape(shape)
+                    tasks = self._submit_group(x, init, group, plan, out[group], terms)
+                    self._pending.append((tasks, buffer))
+                    futures.extend(tasks)
+        else:
+            # Small/unordered designs use a shared dense buffer and Numba's
+            # own parallel loop, never concurrently with the block pool.
+            old = get_num_threads()
+            try:
+                set_num_threads(self.threads)
+                for x, init, out in stripes():
+                    self._materialized_regression(x, init, out)
+            finally:
+                set_num_threads(old)
+        return RegressionBatch(
+            [result.transpose(0, 2, 1)], validate_moments=True, cpu_futures=futures
+        )
 
-    def _materialized_regression(self, marker, h):
+    def _drain_group(self):
+        tasks, buffer = self._pending.popleft()
+        for task in tasks:
+            task.result()
+        return buffer
+
+    def _submit_group(self, marker, h, group, plan, out, terms):
+        p, a = self.design, self.sparse
+        lengths = p["lengths"][group]
+        nbar = p["nbar"][group]
+        args = (
+            a.indptr,
+            a.indices,
+            a.data,
+            marker,
+            p["positions"][group],
+            lengths,
+            p["features"][group],
+            nbar,
+            h[group],
+            self.n_blocks,
+            plan,
+            terms,
+        )
+        remaining = len(plan)
+        lock = Lock()
+
+        def run(task):
+            nonlocal remaining
+            _stream_moments(*args, task)
+            # Only the last successful task solves the group. No worker waits
+            # on another future, including when the pool has just one thread.
+            with lock:
+                remaining -= 1
+                if remaining:
+                    return
+            # Adjacent groups may have consumed the same LD tile. They
+            # retain their own trait parameters and independent solves.
+            for start in range(0, len(lengths), self.trait_batch):
+                rows = slice(start, start + self.trait_batch)
+                _solve_group(terms[rows], nbar[rows], out[rows])
+
+        return [self._pool.submit(run, task) for task in range(len(plan))]
+
+    def _materialized_regression(self, marker, h, result):
         a, p = self.sparse, self.design
         shape = (a.shape[0], marker.shape[1])
         if self.output is None or self.output.shape != shape:
             self.output = np.empty(shape, np.float32)
         sparse_out(a.indptr, a.indices, a.data, marker, self.output)
-        values = []
         for start in range(0, len(p["lengths"]), self.trait_batch):
             end = start + self.trait_batch
             terms = accumulate_partial(
@@ -391,8 +602,11 @@ class CPUMomentRegression:
                 self.n_blocks,
                 128,
             )
-            values.append(solve_parallel(terms, p["nbar"][start:end]))
-        return np.concatenate(values, axis=0).transpose(0, 2, 1)
+            _solve_group(terms, p["nbar"][start:end], result[start:end])
 
     def close(self):
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None
+        self._pending.clear()
         self.output = None

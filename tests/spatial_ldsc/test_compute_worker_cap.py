@@ -18,6 +18,7 @@ from gsMap.spatial_ldsc.execution.engine import SpatialLDSCEngine
 @pytest.fixture(autouse=True)
 def isolate_task_budget(monkeypatch):
     monkeypatch.delenv("SLURM_CPUS_PER_TASK", raising=False)
+    monkeypatch.delenv("SLURM_CPUS_ON_NODE", raising=False)
 
 
 def _stub(configured):
@@ -78,3 +79,4 @@ def test_cpu_cap_never_exceeds_configured(monkeypatch, cores, expected):
     monkeypatch.delenv("GSMAP_LDSC_FORCE_COMPUTE_WORKERS", raising=False)
     monkeypatch.setattr("os.sched_getaffinity", lambda _pid: set(range(cores)))
     assert _resolve(_stub(10), "cpu") == expected
+    assert _resolve(_stub(None), "cpu") == expected

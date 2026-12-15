@@ -18,7 +18,7 @@ import numpy as np
 from gsMap.spatial_ldsc.backends.regression import SharedRegressionBackend
 from gsMap.spatial_ldsc.backends.regression import select_moment_backend as _select_moments
 from gsMap.spatial_ldsc.data.chunks import SpatialLDChunkSource
-from gsMap.spatial_ldsc.data.loading import prepare_trait_data
+from gsMap.spatial_ldsc.data.loading import SharedGWASReference, prepare_trait_data
 from gsMap.spatial_ldsc.data.traits import PARAMETER_KEYS as PARAMETER_KEYS
 from gsMap.spatial_ldsc.data.traits import prepare_shared_trait_arrays, prepare_snp_data_for_blocks
 from gsMap.spatial_ldsc.data.writer import ResultWriter, result_filename
@@ -54,6 +54,15 @@ def prepare_shared_traits(engine, traits):
             _ = table.index.is_unique
     _ = ref.obs_names.is_unique
     started = time.monotonic()
+    cache_dir = getattr(engine.config, "ldsc_gwas_cache_dir", None)
+    reference = SharedGWASReference.build(
+        engine.baseline_ld, engine.w_ld, ref.obs_names, cache_dir
+    )
+    if cache_dir is not None:
+        if reference is not None:
+            logger.info("Using persistent GWAS row cache: %s", cache_dir)
+        else:
+            logger.info("Skipping GWAS row cache: reference needs labeled alignment")
     logger.info(
         "Preparing %d pending GWAS traits with %d reader(s); at most %d files in flight",
         len(pending),
@@ -65,9 +74,11 @@ def prepare_shared_traits(engine, traits):
         ordinal, item = indexed_item
         name, path, filename = item
         try:
-            data, _ = prepare_trait_data(
-                engine.config, name, path, engine.baseline_ld, engine.w_ld, ref
-            )
+            data = reference.prepare(engine.config, name, path) if reference else None
+            if data is None:
+                data, _ = prepare_trait_data(
+                    engine.config, name, path, engine.baseline_ld, engine.w_ld, ref
+                )
             data = prepare_snp_data_for_blocks(data, engine.config.n_blocks)
             arrays = prepare_shared_trait_arrays(
                 data, name=name, filename=filename, n_ref=ref.n_obs
@@ -194,7 +205,8 @@ def run_shared_chunks(
 ):
     """Run a bounded reader → regression → per-trait writer pipeline.
 
-    Up to two prior batches remain in flight, retaining their DLPack owners.
+    GPU batches retain up to two prior DLPack owners. The CPU pool bounds
+    outstanding trait groups separately to limit temporary moment storage.
     Readers are joined and consumers drained before backends/sources close,
     including on preparation, read, compute or write failure.
     """
@@ -213,6 +225,17 @@ def run_shared_chunks(
             )
         )
         logger.info("Shared regression backend: %s", backend.name)
+        depth = _INFLIGHT_PREVIOUS_BATCHES + 1
+        writer_options = {}
+        if getattr(backend, "cpu_moments", False):
+            logger.info("Shared CPU moment workers: %d", backend.moments.threads)
+            depth = backend.moments.max_pending_groups
+            # When one spot batch already fills the group queue, only the
+            # previous batch is needed to overlap output and computation.
+            tile_traits = getattr(backend.moments, "tile_traits", config.ldsc_trait_batch_size)
+            if len(prepared) >= depth * tile_traits:
+                depth = 2
+            writer_options["output_batch_rows"] = 8192
         expected = source.cell_end - source.chunk_starts[0]
         progress = LDSCProgress(
             expected,
@@ -231,6 +254,7 @@ def run_shared_chunks(
                 len(source.chunk_starts),
                 expected,
                 emit_header=emit_header,
+                **writer_options,
             )
             writers.append(writer)
             resources.callback(_abort_if_open, writer)
@@ -248,7 +272,7 @@ def run_shared_chunks(
                 marker=chunk[4] if sparse is not None else None, ldscore=chunk[0]
             )
             inflight.append((i, chunk, batch))
-            if len(inflight) > _INFLIGHT_PREVIOUS_BATCHES:
+            if len(inflight) >= depth:
                 completed_cells += _write_batch(inflight.popleft(), writers)
                 completed_chunks += 1
             progress.update(completed_cells, completed_chunks, dispatched=i + 1)

@@ -1,6 +1,7 @@
 """Four-column fast path: exact trait masks/weights and bounded CPU/GPU paths."""
 
 import os
+from contextlib import closing
 from types import SimpleNamespace
 
 import numpy as np
@@ -126,7 +127,7 @@ def test_cpu_grouped_moments_preserve_single_row_updates_and_partial_sums():
 
 def test_streamed_cpu_matches_materialized_across_masked_blocks_and_tail():
     # Non-divisible block sizes, holes between SNPs, a tiny tail and a block
-    # spanning multiple 512-SNP tiles. Force the reference via trait grouping.
+    # spanning multiple 512-SNP tiles. Force the materialized reference explicitly.
     blocks = 17
     a, marker, prepared = fixture_data(blocks, 23, 3)
     a = sparse.vstack([a] * 28, format="csr")
@@ -139,11 +140,228 @@ def test_streamed_cpu_matches_materialized_across_masked_blocks_and_tail():
     streamed = CPUMomentRegression(a, prepared, blocks, threads=3)
     reference_backend = CPUMomentRegression(a, prepared, blocks, threads=3, trait_batch=2)
     assert streamed._tile_plan is not None
-    assert reference_backend._tile_plan is None
-    for x in (marker, marker[:, :1]):
-        np.testing.assert_array_equal(streamed.compute(x), reference_backend.compute(x))
-        assert streamed.output is None
-        assert reference_backend.output.shape == (a.shape[0], x.shape[1])
+    assert len(reference_backend._tile_plan) == 2
+    reference_backend._tile_plan = None
+    with closing(streamed), closing(reference_backend):
+        for x in (marker, marker[:, :1]):
+            np.testing.assert_array_equal(streamed.compute(x), reference_backend.compute(x))
+            assert streamed.output is None
+            assert reference_backend.output.shape == (a.shape[0], x.shape[1])
+
+
+def _ordered_panel(count, cells=13):
+    """Small real-shaped panel, large enough for the CPU streaming threshold."""
+    blocks = 7
+    a, marker, base = fixture_data(blocks=blocks, cells=cells, traits=3)
+    a = sparse.vstack([a] * 68, format="csr")
+    prepared = []
+    for t in range(count):
+        trait = base[t % len(base)]
+        # Missing SNPs and a changing first and last row without disjoint masks.
+        rows = np.sort(trait["indices"]) + t % 17
+        prepared.append(dict(trait, indices=rows, name=f"trait{t}"))
+    return a, marker, prepared, blocks
+
+
+def test_cpu_atlas_100_traits_stream_in_bounded_groups(monkeypatch):
+    from gsMap.spatial_ldsc.backends import cpu_moments
+
+    a, marker, prepared, blocks = _ordered_panel(100)
+    sizes = []
+    solve = cpu_moments._solve_group
+
+    def record(terms, nbar, out):
+        sizes.append(len(nbar))
+        solve(terms, nbar, out)
+
+    monkeypatch.setattr(cpu_moments, "_solve_group", record)
+    with (
+        closing(CPUMomentRegression(a, prepared, blocks, threads=3)) as backend,
+        closing(CPUMomentRegression(a, prepared, blocks, threads=1)) as dense,
+    ):
+        dense._tile_plan = None
+        # 25 groups of four traits share seven projections (six full, one tail).
+        assert len(backend._tile_plan) == 7
+        assert backend.tile_traits == 16
+        # Several batches can be outstanding; neither completion order nor
+        # the tail can change the original trait/spot order or the statistics.
+        inputs = (marker, marker[:, :1], marker[:, 2:9])
+        pending = [backend.submit(x) for x in inputs]
+        assert len(backend._pending) <= backend.max_pending_groups
+        for batch in pending:
+            batch.wait()
+        assert sizes == [4] * (25 * len(inputs))
+        for batch, x in reversed(list(zip(pending, inputs, strict=True))):
+            batch.wait()
+            output = batch.to_host()
+            assert output.shape == (100, 2, x.shape[1])
+            np.testing.assert_array_equal(output, dense.compute(x))
+        assert backend.output is None
+
+
+@pytest.mark.parametrize("width", [401, 803])
+def test_cpu_wide_batch_keeps_initializer_and_covers_all_columns(width):
+    a, marker, prepared = fixture_data(blocks=7, cells=width, traits=3)
+    with closing(CPUMomentRegression(a, prepared, 7, threads=2)) as backend:
+        result = backend.compute(marker)
+        assert backend.output.shape[1] <= 400
+        compare(result, reference(a, marker, prepared, 7))
+
+
+def test_parallel_initialization_and_workspace_reuse_preserve_results():
+    a, marker, prepared, blocks = _ordered_panel(19, cells=203)
+    reference_design = prepare_moment_design(a, prepared, blocks)
+    parallel = prepare_moment_design(a, prepared, blocks, workers=3)
+    for key, expected in reference_design.items():
+        np.testing.assert_array_equal(parallel[key], expected)
+    with (
+        closing(CPUMomentRegression(a, prepared, blocks, threads=3)) as k,
+        closing(CPUMomentRegression(a, prepared, blocks, threads=1)) as dense,
+    ):
+        dense._tile_plan = None
+        # Multiple reuses and resizes before the oldest result is retrieved.
+        xs = [marker[:, :n] for n in (1, 2, 203, 19, 203, 17, 203, 1)]
+        pending = [k.submit(x) for x in xs]
+        assert len(k._pending) == k.max_pending_groups
+        assert len({id(b) for _, b in k._pending}) == k.max_pending_groups
+        for batch, x in zip(pending, xs, strict=True):
+            np.testing.assert_array_equal(batch.to_host(), dense.compute(x))
+
+
+def test_disjoint_masks_split_only_one_group_and_stream_wide_batch(monkeypatch):
+    from gsMap.spatial_ldsc.backends import cpu_moments
+
+    a, marker, prepared, blocks = _ordered_panel(5, cells=403)
+    for d in prepared[2:4]:
+        d["indices"] += a.shape[0] // 2
+    monkeypatch.setattr(cpu_moments, "available_cpu_count", lambda: 4)
+    with (
+        closing(CPUMomentRegression(a, prepared, blocks, threads=4)) as backend,
+        closing(CPUMomentRegression(a, prepared, blocks, threads=1)) as dense,
+    ):
+        dense._tile_plan = None
+        if backend.threads >= 3:
+            assert [g for g, _ in backend._tile_plan] == [slice(0, 2), slice(2, 4), slice(4, 5)]
+        np.testing.assert_array_equal(backend.compute(marker), dense.compute(marker))
+        assert backend.output is None
+
+
+def test_deeper_queue_only_for_large_panels_on_many_cores(monkeypatch):
+    from gsMap.spatial_ldsc.backends import cpu_moments
+
+    a, _, prepared, blocks = _ordered_panel(100)
+    monkeypatch.setattr(cpu_moments, "available_cpu_count", lambda: 128)
+    monkeypatch.setattr(cpu_moments.numba_config, "NUMBA_NUM_THREADS", 128)
+    monkeypatch.setattr(cpu_moments, "_MOMENT_BUFFER_BYTES", 1500 * 8 * blocks * 14 * 8)
+    assert CPUMomentRegression(a, prepared, blocks, threads=32).max_pending_groups == 3
+    assert CPUMomentRegression(a, prepared, blocks, threads=96).max_pending_groups == 6
+    wide = CPUMomentRegression(a, prepared, blocks, threads=128)
+    assert wide.max_pending_groups == 7
+    assert wide.tile_traits == 8
+    assert wide._stripe_width == 208
+    narrow = CPUMomentRegression(a, prepared, blocks, threads=128, spot_batch=100)
+    assert narrow.max_pending_groups == 7
+    assert narrow.tile_traits == 16
+    assert narrow._stripe_width == 100  # not 96 and a four-column tail
+    assert CPUMomentRegression(a, prepared[:3], blocks).max_pending_groups == 6
+
+
+def test_workspace_respects_memory_across_cpu_and_trait_widths():
+    from gsMap.spatial_ldsc.backends import cpu_moments as cpu
+
+    for blocks in (2, 200, 400, 2000):
+        for workers in (1, 32, 48, 96, 128):
+            for spots in (1, 100, 112, 128, 200, 400):
+                for batch in (1, 3, 4, 8, 16):
+                    tile = cpu._traits_per_ld_tile(100, batch, workers, blocks, spots)
+                    depth, width = cpu._workspace_plan(100, tile, workers, blocks, spots)
+                    assert tile % batch == 0
+                    assert batch <= tile <= 16
+                    assert 1 <= depth <= 7
+                    assert 1 <= width <= 400
+                    assert depth * width * tile * blocks * 14 * 8 <= cpu._MOMENT_BUFFER_BYTES
+
+
+@pytest.mark.parametrize("batch", [1, 3, 4, 7, 8, 16])
+def test_shared_projection_preserves_solve_size_and_order(batch, monkeypatch):
+    from gsMap.spatial_ldsc.backends import cpu_moments
+
+    a, marker, prepared, blocks = _ordered_panel(19, cells=11)
+    for d in prepared[8:16]:
+        d["indices"] += a.shape[0] // 2
+    monkeypatch.setattr(cpu_moments, "available_cpu_count", lambda: 4)
+    with (
+        closing(CPUMomentRegression(a, prepared, blocks, threads=4, trait_batch=batch)) as k,
+        closing(CPUMomentRegression(a, prepared, blocks, threads=1)) as dense,
+    ):
+        assert k.tile_traits % batch == 0
+        assert k.tile_traits <= 16
+        groups = [g for g, _ in k._tile_plan]
+        assert [t for g in groups for t in range(g.start, g.stop)] == list(range(19))
+        if k.threads >= 3:
+            assert all(g.stop <= 8 or g.start >= 8 for g in groups)
+        dense._tile_plan = None
+        np.testing.assert_array_equal(k.compute(marker), dense.compute(marker))
+
+
+def test_projection_width_respects_memory_budget(monkeypatch):
+    from gsMap.spatial_ldsc.backends import cpu_moments
+
+    monkeypatch.setattr(cpu_moments, "_MOMENT_BUFFER_BYTES", 3 * 100 * 4 * 200 * 14 * 8)
+    assert cpu_moments._traits_per_ld_tile(100, 4, 16, 200) == 4
+    assert cpu_moments._traits_per_ld_tile(3, 4, 16, 200) == 4
+
+
+def test_large_trait_groups_use_bounded_strips(monkeypatch):
+    from gsMap.spatial_ldsc.backends import cpu_moments
+
+    a, marker, prepared, blocks = _ordered_panel(19, cells=231)
+    # Space for three concurrent groups of 16 traits and 112 spots, not
+    # even one 400-spot group. The last trait group and spot strip are short.
+    per_spot = blocks * 14 * 8 * 16
+    monkeypatch.setattr(cpu_moments, "_MOMENT_BUFFER_BYTES", 3 * 112 * per_spot)
+    with (
+        closing(CPUMomentRegression(a, prepared, blocks, threads=2, trait_batch=16)) as backend,
+        closing(CPUMomentRegression(a, prepared, blocks, threads=1)) as dense,
+    ):
+        dense._tile_plan = None
+        assert backend.max_pending_groups == 3
+        assert backend._stripe_width == 112
+        np.testing.assert_array_equal(backend.compute(marker), dense.compute(marker))
+        assert backend.output is None
+
+
+def test_streamed_worker_error_propagates_and_joins(monkeypatch):
+    from gsMap.spatial_ldsc.backends import cpu_moments
+
+    a, marker, prepared, blocks = _ordered_panel(3)
+
+    def fail(*args):
+        raise RuntimeError("block failed")
+
+    monkeypatch.setattr(cpu_moments, "_stream_moments", fail)
+    with closing(CPUMomentRegression(a, prepared, blocks, threads=2)) as backend:
+        batch = backend.submit(marker)
+        with pytest.raises(RuntimeError, match="block failed"):
+            batch.to_host()
+    assert all(f.done() for f in batch.cpu_futures)
+    assert backend._pool is None
+    assert not backend._pending
+
+
+def test_cpu_moment_thread_budget(monkeypatch):
+    from gsMap.spatial_ldsc.backends import cpu_moments
+
+    a, _, prepared = fixture_data()
+    monkeypatch.setattr(cpu_moments, "available_cpu_count", lambda: 64)
+    monkeypatch.setattr(cpu_moments.numba_config, "NUMBA_NUM_THREADS", 32)
+    assert CPUMomentRegression(a, prepared, 7).threads == 32
+    assert CPUMomentRegression(a, prepared, 7, threads=3).threads == 3
+    monkeypatch.setattr(cpu_moments, "available_cpu_count", lambda: 4)
+    assert CPUMomentRegression(a, prepared, 7).threads == 4
+    assert CPUMomentRegression(a, prepared, 7, threads=100).threads == 4
+    with pytest.raises(ValueError, match="trait_batch"):
+        CPUMomentRegression(a, prepared, 7, trait_batch=17)
 
 
 def test_stream_plan_balances_nonzeros_without_reordering_blocks():
@@ -153,7 +371,7 @@ def test_stream_plan_balances_nonzeros_without_reordering_blocks():
     design = {"lengths": [len(rows)], "positions": rows[None, :]}
     nnz = np.where(rows < 40000, 25, 1)
     indptr = np.r_[0, nnz.cumsum()]
-    plan = _plan_streaming(design, len(rows), 8, 2, 4, indptr)
+    plan = _plan_streaming(design, len(rows), 8, 2, indptr)
     assert plan[0, 1] < 4
     np.testing.assert_array_equal(plan[0, [1, 3]], plan[1, [0, 2]])
     np.testing.assert_array_equal(plan[:, 2:], plan[:, :2] * 10000)
@@ -166,11 +384,11 @@ def test_stream_plan_rejects_unordered_and_disjoint_trait_masks():
 
     rows = np.arange(32768, dtype=np.int32)
     design = {"lengths": [len(rows)] * 2, "positions": np.stack([rows, rows + len(rows)])}
-    assert _plan_streaming(design, 65536, 8, 4, 4) is None
+    assert _plan_streaming(design, 65536, 8, 4) is None
     design["positions"][1] = rows
-    assert _plan_streaming(design, 65536, 8, 4, 4) is not None
+    assert _plan_streaming(design, 65536, 8, 4) is not None
     design["positions"][1, :2] = [1, 0]
-    assert _plan_streaming(design, 65536, 8, 4, 4) is None
+    assert _plan_streaming(design, 65536, 8, 4) is None
 
 
 def test_ordered_gene_projection_matches_selected_csr_product_exactly():
@@ -348,8 +566,13 @@ def test_failure_discards_partial_results(tmp_path, monkeypatch):
     calls = []
 
     class InvalidMoments:
-        def compute(self, g):
-            return np.full((1, 2, g.shape[1]), np.nan)
+        threads = 1
+        max_pending_groups = 3
+
+        def submit(self, g):
+            from gsMap.spatial_ldsc.backends.regression import RegressionBatch
+
+            return RegressionBatch([np.full((1, 2, g.shape[1]), np.nan)], validate_moments=True)
 
         def close(self):
             calls.append("closed")

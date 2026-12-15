@@ -14,10 +14,11 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from gsMap.config.spatial_ldsc_config import ALIGNED_GPU_BATCH_SIZE
+from gsMap.config.spatial_ldsc_config import ALIGNED_GPU_BATCH_SIZE, MAX_LDSC_TRAIT_BATCH
 from gsMap.spatial_ldsc.data.traits import PARAMETER_KEYS
 
 if TYPE_CHECKING:
+    from concurrent.futures import Future
     from typing import Any
 
 logger = logging.getLogger("gsMap.spatial_ldsc.regression_backend")
@@ -30,7 +31,7 @@ def select_moment_backend(config, sparse, prepared, ld_backend, platform):
     requested = getattr(config, "ldsc_regression_backend", "auto")
     if requested not in ("auto", "jax", "moments"):
         raise ValueError("Unknown LDSC regression backend")
-    if not 1 <= config.ldsc_trait_batch_size <= 16:
+    if not 1 <= config.ldsc_trait_batch_size <= MAX_LDSC_TRAIT_BATCH:
         raise ValueError("ldsc_trait_batch_size must be 1..16")
     if requested == "jax":
         return None
@@ -42,8 +43,9 @@ def select_moment_backend(config, sparse, prepared, ld_backend, platform):
                 sparse,
                 prepared,
                 config.n_blocks,
-                threads=getattr(config, "ldsc_compute_workers", 10),
+                threads=getattr(config, "ldsc_compute_workers", None),
                 trait_batch=config.ldsc_trait_batch_size,
+                spot_batch=getattr(config, "spots_per_chunk_quick_mode", None),
             )
         if ld_backend is not None and hasattr(ld_backend, "compute_torch"):
             try:
@@ -75,17 +77,26 @@ class RegressionBatch:
     owners: Any = None
     validate_moments: bool = False
     valid_cells: int | None = None
+    cpu_futures: list[Future[None]] | None = None
 
     def wait(self) -> None:
         """Finish all consumers before the caller releases producer owners."""
+        if self.cpu_futures is not None:
+            for task in self.cpu_futures:
+                task.result()
+            return
         import jax
 
         jax.block_until_ready(self.groups)
 
     def to_host(self) -> np.ndarray:
-        import jax
+        if self.cpu_futures is not None:
+            self.wait()
+            result = self.groups[0]
+        else:
+            import jax
 
-        result = np.concatenate(jax.device_get(self.groups), axis=0)
+            result = np.concatenate(jax.device_get(self.groups), axis=0)
         if self.valid_cells is not None:
             result = result[..., : self.valid_cells]
         if self.validate_moments and (not np.isfinite(result).all() or np.any(result[:, 1] <= 0)):
@@ -171,7 +182,7 @@ class SharedRegressionBackend(AbstractContextManager):
             raise RuntimeError("Shared regression backend is closed")
         if self.moments is not None:
             if self.cpu_moments:
-                return RegressionBatch([self.moments.compute(marker)], validate_moments=True)
+                return self.moments.submit(marker)
             # Reuse the compiled shape only after an automatic full GPU batch.
             # Each column is an independent fit. Duplicate a real column rather
             # than creating a singular zero design; trim before validation/write.

@@ -10,6 +10,7 @@ import bz2
 import gzip
 import logging
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -21,7 +22,7 @@ from numba import njit
 logger = logging.getLogger("gsMap.spatial_ldsc.io")
 
 # Avoid compilation overhead on small studies and bound the hash table to 256 MiB.
-_MIN_FAST_LOOKUP_ROWS = 2_000_000
+_MIN_FAST_LOOKUP_ROWS = 500_000
 _MAX_FAST_LOOKUP_ROWS = 32_000_000
 
 # Match pandas read_csv's standard NA tokens plus gsMap's explicit "." token.
@@ -132,12 +133,22 @@ def _reference_rows(snps, reference):
     return keep, pc.fill_null(lookup.slice(n), -1).to_numpy()
 
 
-def read_reference_sumstats(path, reference_snps):
-    """Return (reference rows, global N maximum, global lambda GC), or None.
+class ReferenceRows(NamedTuple):
+    """Unfiltered, deduplicated matches and pre-intersection QC statistics."""
+
+    positions: np.ndarray
+    n: np.ndarray
+    z: np.ndarray
+    n_max: np.float32
+    lambda_gc: float
+
+
+def read_reference_arrays(path, reference):
+    """Return numeric matches in reference order and the original column order.
 
     Arrow owns the full SNP column as compact UTF-8 buffers. Only reference
-    matches become Python strings/DataFrames. Each file uses one parser thread;
-    parallelism is controlled by the bounded file-preparation pool.
+    matched row offsets are needed by the shared backend. Each file uses one
+    parser thread; parallelism is controlled by the bounded file-preparation pool.
     """
     path = Path(path)
     opener = gzip.open if path.suffix == ".gz" else bz2.open if path.suffix == ".bz2" else open
@@ -164,8 +175,7 @@ def read_reference_sumstats(path, reference_snps):
     # Build the large GWAS ID hash table once. The first part of the lookup
     # identifies first occurrences for whole-file QC; the tail maps reference
     # IDs directly to those same original rows, without filtering the table.
-    reference = reference_snps if reference_snps.is_unique else reference_snps.drop_duplicates()
-    keep, positions = _reference_rows(table["SNP"], pa.array(reference, type=pa.string()))
+    keep, positions = _reference_rows(table["SNP"], reference)
     n = table["N"].to_numpy().astype(np.float32)
     z = table["Z"].to_numpy().astype(np.float32)
     unique_rows = int(keep.sum())
@@ -177,12 +187,26 @@ def read_reference_sumstats(path, reference_snps):
     # index. There is no need to hash the retained SNP strings a second time.
     rows = np.flatnonzero(present)
     selected = positions[rows]
-    columns = {"SNP": reference.take(rows), "N": n[selected], "Z": z[selected]}
-    frame = pd.DataFrame({name: columns[name] for name in header if name in columns}, index=rows)
     logger.info(
         "Read %d GWAS rows (%d unique); materialized %d reference SNPs via Arrow",
         original_rows,
         unique_rows,
-        len(frame),
+        len(rows),
     )
-    return frame, n_max, lambda_gc
+    return ReferenceRows(rows, n[selected], z[selected], n_max, lambda_gc), header
+
+
+def read_reference_sumstats(path, reference_snps):
+    """Return a labeled frame for individual traits and non-aligned references."""
+    if reference_snps.inferred_type != "string":
+        return None
+    reference = reference_snps if reference_snps.is_unique else reference_snps.drop_duplicates()
+    parsed = read_reference_arrays(path, pa.array(reference, type=pa.string()))
+    if parsed is None:
+        return None
+    data, header = parsed
+    columns = {"SNP": reference.take(data.positions), "N": data.n, "Z": data.z}
+    frame = pd.DataFrame(
+        {name: columns[name] for name in header if name in columns}, index=data.positions
+    )
+    return frame, data.n_max, data.lambda_gc

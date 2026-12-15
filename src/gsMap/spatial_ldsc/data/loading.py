@@ -7,19 +7,22 @@ import os
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 import anndata as ad
 import numpy as np
 import pandas as pd
 import psutil
+import pyarrow as pa
 import pyarrow.feather as feather
 import scipy.sparse as sp
 
 from gsMap.config import SpatialLDSCConfig
 from gsMap.latent2gene.marker_layout import marker_publish_hook, open_marker_obs_indices
 from gsMap.latent2gene.memmap_io import MemMapDense
-from gsMap.spatial_ldsc.data.sumstats import read_reference_sumstats
+from gsMap.spatial_ldsc.data.gwas_cache import GWASCache
+from gsMap.spatial_ldsc.data.sumstats import read_reference_arrays, read_reference_sumstats
 from gsMap.utils.cpu import available_cpu_count
 from gsMap.utils.h5ad import read_h5ad_metadata
 
@@ -788,6 +791,84 @@ def load_common_resources_direct_ldscore(
     return baseline_ld, w_ld, ldscore_adata
 
 
+def _gwas_filter(config, n, chisq, n_max, lambda_gc, *, matched):
+    """Apply the same whole-file cutoff and invalid-N policy to either reader."""
+    chisq_max = config.chisq_max
+    if chisq_max is None:
+        chisq_max = max(0.001 * n_max, 80)
+    logger.info(f"Lambda GC (genomic control λ): {lambda_gc:.4f}")
+    valid = np.isfinite(n) & (n > 0)
+    n_invalid = len(n) - np.count_nonzero(valid)
+    if n_invalid:
+        logger.warning(f"Dropping {n_invalid:,} SNPs with a missing or non-positive N")
+    valid &= chisq < chisq_max
+    logger.info(
+        "Filtered to %d %sSNPs with chi^2 < %s",
+        np.count_nonzero(valid),
+        "reference " if matched else "",
+        chisq_max,
+    )
+    return valid
+
+
+@dataclass(frozen=True)
+class SharedGWASReference:
+    """Common numeric reference for GWAS with the same unique ordered SNP axis."""
+
+    snps: pa.Array
+    baseline: np.ndarray
+    baseline_sum: np.ndarray
+    weights: np.ndarray
+    cache: GWASCache | None
+
+    @classmethod
+    def build(cls, baseline, weights, matrix_index, cache_dir=None):
+        if (
+            baseline is None
+            or weights is None
+            or not baseline.index.is_unique
+            or baseline.index.inferred_type != "string"
+            or len(baseline) > np.iinfo(np.int32).max
+            or not baseline.index.equals(weights.index)
+            or not baseline.index.equals(matrix_index)
+            or baseline.shape[1] != 2
+        ):
+            return None
+        snps = pa.array(baseline.index, type=pa.string())
+        return cls(
+            snps,
+            baseline.to_numpy(dtype=np.float32),
+            baseline.sum(axis=1).to_numpy(dtype=np.float32),
+            weights.LD_weights.to_numpy(dtype=np.float32),
+            GWASCache(cache_dir, snps) if cache_dir is not None else None,
+        )
+
+    def prepare(self, config, name, path):
+        logger.info("Preparing data for %s...", name)
+        if self.cache is not None:
+            data = self.cache.read(path)
+        else:
+            parsed = read_reference_arrays(path, self.snps)
+            data = parsed[0] if parsed else None
+        if data is None:
+            return None
+        chisq = data.z**2
+        keep = _gwas_filter(config, data.n, chisq, data.n_max, data.lambda_gc, matched=True)
+        rows = data.positions[keep]
+        if len(rows) < 200000:
+            logger.warning("WARNING: Only %d common SNPs", len(rows))
+        n = data.n[keep]
+        return dict(
+            baseline_ld=self.baseline[rows],
+            baseline_ld_sum=self.baseline_sum[rows],
+            w_ld=self.weights[rows],
+            chisq=chisq[keep],
+            N=n,
+            Nbar=n.mean() if len(n) else np.float32(np.nan),
+            snp_positions=rows,
+        )
+
+
 def prepare_trait_data(
     config: SpatialLDSCConfig,
     trait_name: str,
@@ -813,32 +894,20 @@ def prepare_trait_data(
     else:
         sumstats, n_max, lambda_gc = fast
 
-    # Filter by chi-squared
-    chisq_max = config.chisq_max
-    if chisq_max is None:
-        chisq_max = max(0.001 * n_max, 80)
     sumstats["chisq"] = sumstats.Z**2
-
-    # Calculate genomic control lambda (λGC) before filtering
-    logger.info(f"Lambda GC (genomic control λ): {lambda_gc:.4f}")
-
-    # A missing or non-positive sample size would make every weight (and so every
-    # spot's regression) NaN; drop such SNPs like missing Z values.
-    valid_n = np.isfinite(sumstats.N.to_numpy()) & (sumstats.N.to_numpy() > 0)
-    n_invalid_n = int((~valid_n).sum())
-    if n_invalid_n:
-        logger.warning(f"Dropping {n_invalid_n:,} SNPs with a missing or non-positive N")
-    sumstats = sumstats[valid_n & (sumstats.chisq.to_numpy() < chisq_max)]
+    valid = _gwas_filter(
+        config,
+        sumstats.N.to_numpy(),
+        sumstats.chisq.to_numpy(),
+        n_max,
+        lambda_gc,
+        matched=fast is not None,
+    )
+    sumstats = sumstats[valid]
     # Only the fast reader's index contains reference offsets, and those
     # refer to the original baseline only when its SNPs are unique.
     reference_rows = sumstats.index.to_numpy()
     sumstats = sumstats.set_index("SNP")
-    logger.info(
-        "Filtered to %d %sSNPs with chi^2 < %s",
-        len(sumstats),
-        "reference " if fast is not None else "",
-        chisq_max,
-    )
 
     # Intersect trait sumstats with common resources
     # The Arrow reader already returns unique rows in reference order.
