@@ -99,6 +99,20 @@ def configure_jax_platform(use_accelerator: bool = True):
         ) from None
 
 
+def h5ad_index_length(group: h5py.Group) -> int:
+    """Count index entries without loading labels or counting distinct categories."""
+    index = group[group.attrs.get("_index", "_index")]
+    if isinstance(index, h5py.Group):
+        # Categorical indices store codes; nullable strings store values and a mask.
+        if "codes" in index:
+            index = index["codes"]
+        elif "values" in index:
+            index = index["values"]
+        else:
+            raise ValueError(f"Unsupported AnnData index encoding at {index.name}")
+    return index.shape[0]
+
+
 def get_anndata_shape(h5ad_path: str):
     """Get the shape (n_obs, n_vars) of an AnnData file without loading it."""
     with h5py.File(h5ad_path, "r") as f:
@@ -123,18 +137,7 @@ def get_anndata_shape(h5ad_path: str):
             logger.error("Could not determine index for 'var'.")
             return None
 
-        # The shape is the length of these index arrays
-        obs_obj = f["obs"][obs_index_key]
-        if isinstance(obs_obj, h5py.Group):
-            obs_obj = obs_obj["categories"]
-        n_obs = obs_obj.shape[0]
-
-        var_obj = f["var"][var_index_key]
-        if isinstance(var_obj, h5py.Group):
-            var_obj = var_obj["categories"]
-        n_vars = var_obj.shape[0]
-
-        return n_obs, n_vars
+        return h5ad_index_length(f["obs"]), h5ad_index_length(f["var"])
 
 
 def inspect_h5ad_structure(filename):

@@ -3,13 +3,6 @@
 import logging
 from importlib.metadata import PackageNotFoundError, version
 
-import pandas as pd
-
-# Prevent pandas from using PyArrow-backed string arrays, which are
-# incompatible with anndata's h5ad writer (h5py cannot serialise
-# ArrowStringArray).  This must be set before any DataFrame is created.
-pd.options.future.infer_string = False
-
 # Distribution name on PyPI. The 2.x line was previewed as "gsMap3D" (0.1.x).
 package_name = "gsMap"
 try:

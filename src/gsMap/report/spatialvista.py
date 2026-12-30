@@ -63,7 +63,9 @@ def export_spatialvista(
         metadata = pd.read_csv(
             report_dir / "spot_metadata.csv",
             usecols=columns,
-            converters=dict.fromkeys(["spot", "sample_name", *annotations], str),
+            dtype=dict.fromkeys(["spot", "sample_name", *annotations], str),
+            keep_default_na=False,
+            na_values=[""],
         )
     if missing := set(columns).difference(metadata.columns):
         raise ValueError(f"Missing 3D report metadata columns: {sorted(missing)}")

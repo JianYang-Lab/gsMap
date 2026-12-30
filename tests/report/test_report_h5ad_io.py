@@ -84,12 +84,12 @@ def test_sampled_obs_does_not_decode_full_index(tmp_path, monkeypatch):
         {
             "sample_name": pd.Categorical(["001", "002"] * (n // 2)),
             "domain": pd.Categorical(["01", "NA", None, "脑"] * (n // 4)),
-            "label": [f"zone-{i}" for i in range(n)],
+            "label": [None if i == 0 else f"zone-{i}" for i in range(n)],
         },
         index=pd.Index([f"点-{i}" for i in range(n)], name="barcode"),
     )
     path = tmp_path / "sampled.h5ad"
-    ad.AnnData(obs=obs).write_h5ad(path)
+    ad.AnnData(obs=obs).write_h5ad(path, convert_strings_to_categoricals=False)
     read_elem = h5ad.read_elem
 
     def guard(node):
@@ -97,7 +97,7 @@ def test_sampled_obs_does_not_decode_full_index(tmp_path, monkeypatch):
         return read_elem(node)
 
     monkeypatch.setattr(h5ad, "read_elem", guard)
-    rows = np.random.default_rng(71).choice(n, size=575, replace=False)
+    rows = np.r_[0, np.random.default_rng(71).choice(n, size=575, replace=False), 0]
     sampled, actual_rows = h5ad.read_sampled_obs(
         path, ["domain", "label", "absent", "barcode"], lambda _: rows
     )

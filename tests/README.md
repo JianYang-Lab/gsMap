@@ -3,12 +3,17 @@
 Run the default suite from the repository root:
 
 ```bash
-JAX_PLATFORMS=cpu python -m pytest
+uv sync --locked --extra cpu --group tests
+JAX_PLATFORMS=cpu uv run --no-sync pytest -m 'not real_data and not gpu and not benchmark'
 ```
 
 Pytest uses the local `src/` tree. Tests requiring downloaded data are opt-in;
 tests requiring optional libraries or Node.js report a skip when unavailable.
 The default suite does not download resources or submit scheduler jobs.
+
+On a GPU allocation
+with matching Torch and JAX CUDA wheels, use `JAX_PLATFORMS=cuda python -m pytest -m gpu`.
+Run performance probes under `tests/tools/` separately from correctness checks.
 
 ## Organization
 
@@ -39,8 +44,11 @@ than assuming that all real-data cases live in `integration/`.
 Download and extract the CI test bundle using the resource downloader, then run:
 
 ```bash
-python tests/tools/fetch_resources.py ci-test-data --destination .test-data
-JAX_PLATFORMS=cpu python -m pytest tests -m real_data --run-real-data \
+uv sync --locked --extra cpu --group tests
+uv run --no-sync python tests/tools/fetch_resources.py --catalog docs/resource_catalog.json \
+  --base-url https://yanglab-obs.lab.westlake.edu.cn/public/gsMap/gsMap3D-r1 \
+  ci-test-data --destination .test-data
+JAX_PLATFORMS=cpu uv run --no-sync pytest tests -m 'real_data and not gpu' --run-real-data \
   --test-data .test-data/ci-test-data \
   --work-dir .test-results
 ```

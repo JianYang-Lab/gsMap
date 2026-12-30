@@ -2,22 +2,33 @@ import logging
 
 import numpy as np
 import pandas as pd
-import pyranges1 as pr
 import scipy.sparse
 
 logger = logging.getLogger(__name__)
 
 
-def _ensure_ruranges_overlap_api():
-    """Restore the ruranges API shape expected by pyranges1 when needed."""
-    try:
-        import ruranges
-        import ruranges.numpy as ruranges_numpy
-    except ImportError:
-        return
+def _join_intervals(snps: pd.DataFrame, features: pd.DataFrame) -> pd.DataFrame:
+    """Find half-open overlaps, sharing chromosome codes between both tables."""
+    from ruranges.numpy import overlaps
 
-    if not hasattr(ruranges, "overlaps") and hasattr(ruranges_numpy, "overlaps"):
-        ruranges.overlaps = ruranges_numpy.overlaps
+    groups, _ = pd.factorize(pd.concat([snps["Chromosome"], features["Chromosome"]]))
+    groups = groups.astype(np.uint32)
+    left, right = overlaps(
+        starts=snps["Start"].to_numpy(dtype=np.int64),
+        ends=snps["End"].to_numpy(dtype=np.int64),
+        starts2=features["Start"].to_numpy(dtype=np.int64),
+        ends2=features["End"].to_numpy(dtype=np.int64),
+        groups=groups[: len(snps)],
+        groups2=groups[len(snps) :],
+        sort_output=True,
+    )
+    matched = features.drop(columns="Chromosome").rename(
+        columns={"Start": "Start_b", "End": "End_b"}
+    )
+    return pd.concat(
+        [snps.iloc[left].reset_index(drop=True), matched.iloc[right].reset_index(drop=True)],
+        axis=1,
+    )
 
 
 def create_snp_feature_map(
@@ -50,7 +61,7 @@ def create_snp_feature_map(
         'bed' or 'dict'.
     mapping_data : Union[pd.DataFrame, Dict[str, str]]
         Mapping source data. For 'bed' type, this should be a DataFrame read from
-        a standard BED file using pr.read_bed() with columns:
+        a standard BED file with columns:
         - Chromosome (chr)
         - Start (0-based start position)
         - End (1-based end position)
@@ -136,7 +147,7 @@ def create_snp_feature_map(
         feature_to_idx = {f: i for i, f in enumerate(unique_feature_names)}
         n_features = len(unique_feature_names)
 
-        # 2. Prepare BIM for PyRanges
+        # 2. Prepare BIM for interval matching
         bim_pr_df = bim_df[["CHR", "BP", "SNP", "snp_row_idx"]].rename(
             columns={"CHR": "Chromosome", "BP": "Start"}
         )
@@ -151,9 +162,6 @@ def create_snp_feature_map(
             df_features["Chromosome"].astype(str).str.replace("chr", "", case=False)
         )
 
-        _ensure_ruranges_overlap_api()
-        pr_bim = pr.PyRanges(bim_pr_df)
-
         # 3. Pre-calculate TSS
         if strategy == "tss":
             if "Strand" not in df_features.columns:
@@ -166,13 +174,7 @@ def create_snp_feature_map(
         df_features["Start"] = np.maximum(0, df_features["Start"] - feature_window_size)
         df_features["End"] = df_features["End"] + feature_window_size
 
-        pr_features = pr.PyRanges(df_features)
-
-        # 5. Join
-        # Columns from pr_features (Right) that overlap with pr_bim (Left) get suffix '_b'
-        # Overlapping cols usually: Start, End.
-        # pr_bim (SNP) Start is 'Start'. pr_features (Window) Start is 'Start_b'.
-        joined = pr_bim.join_overlaps(pr_features, suffix="_b").copy()
+        joined = _join_intervals(bim_pr_df, df_features)
 
         logger.info(f"Initial SNP-feature overlaps: {len(joined)} pairs")
         if not joined.empty:
@@ -195,7 +197,7 @@ def create_snp_feature_map(
 
             elif strategy == "center":
                 # Calculate center of the feature interval (the window around feature)
-                # 'Start_b' and 'End_b' are the feature window coordinates from PyRanges join
+                # 'Start_b' and 'End_b' are the feature window coordinates from the join
                 joined["feature_center"] = (joined["Start_b"] + joined["End_b"]) / 2.0
                 # Calculate distance from SNP position ('Start') to center
                 joined["distance_to_center"] = np.abs(joined["Start"] - joined["feature_center"])

@@ -52,7 +52,7 @@ def test_report_3d_display_default_balances_density_and_interaction():
 
 
 def test_report_gene_plot_limit_defaults_to_ten_in_both_interfaces():
-    from click import Context
+    from typer import Context
     from typer.main import get_command
 
     from gsMap.cli import app
@@ -64,7 +64,7 @@ def test_report_gene_plot_limit_defaults_to_ten_in_both_interfaces():
     option = next(param for param in command.params if param.name == "top_corr_genes")
     assert option.default == 10
     # Users can still request the former breadth (and other valid limits).
-    assert option.type.convert("50", option, Context(command)) == 50
+    assert option.process_value(Context(command), "50") == 50
 
 
 def test_report_umap_and_2d_defaults_prioritize_visual_density():
@@ -403,6 +403,8 @@ def test_report_worker_count_uses_existing_cpu_configuration(monkeypatch):
 
 
 def test_nonfinite_precomputed_umap_is_recomputed_from_embedding(monkeypatch):
+    import scanpy as sc
+
     adata = ad.AnnData(X=np.zeros((4, 1), dtype=np.float32))
     adata.obsm["emb_cell"] = np.arange(12, dtype=np.float32).reshape(4, 3)
     adata.obsm["X_umap"] = np.array(
@@ -411,7 +413,13 @@ def test_nonfinite_precomputed_umap_is_recomputed_from_embedding(monkeypatch):
     )
     calls = []
 
-    def fake_neighbors(target, *, use_rep):
+    def fake_neighbors(target, *, use_rep=None, use=None):
+        assert sc.settings.n_jobs == 1
+        if use is not None:
+            from anndata.acc import A
+
+            assert use == A.obsm["emb_cell"]
+            use_rep = "emb_cell"
         calls.append(("neighbors", use_rep))
 
     expected = np.array(
@@ -425,9 +433,14 @@ def test_nonfinite_precomputed_umap_is_recomputed_from_embedding(monkeypatch):
 
     monkeypatch.setattr("scanpy.pp.neighbors", fake_neighbors)
     monkeypatch.setattr("scanpy.tl.umap", fake_umap)
+    monkeypatch.setattr("numba.get_num_threads", lambda: 1)
+    if hasattr(sc.settings, "override"):
+        monkeypatch.setattr(sc.settings, "n_jobs", 4)
+    original_jobs = sc.settings.n_jobs
 
     result = _calculate_umap_from_embeddings(adata, "emb_cell")
 
+    assert sc.settings.n_jobs == original_jobs
     assert calls == [("neighbors", "emb_cell"), ("umap", None)]
     np.testing.assert_array_equal(result, expected)
 

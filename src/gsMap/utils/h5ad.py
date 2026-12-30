@@ -72,17 +72,25 @@ def read_sampled_obs(path: Path, columns, select_rows) -> tuple[pd.DataFrame, np
 
         def take(key):
             node = group[key]
-            if (
-                len(rows) > 0
-                and len(rows) * 8 < len(sample_names)
-                and isinstance(node, h5py.Dataset)
-                and node.attrs.get("encoding-type") == "string-array"
-            ):
+            encoding = node.attrs.get("encoding-type")
+            if 0 < len(rows) * 8 < len(sample_names) and encoding in {
+                "string-array",
+                "nullable-string-array",
+            }:
                 # HDF5 requires sorted unique indices. Bound the size of each
                 # selection; building a single large point list can be quadratic.
-                strings = node.asstr()
-                parts = [strings[ordered[i : i + 512]] for i in range(0, len(ordered), 512)]
-                return np.concatenate(parts)[inverse]
+                def gather(dataset):
+                    parts = [dataset[ordered[i : i + 512]] for i in range(0, len(ordered), 512)]
+                    return np.concatenate(parts)[inverse]
+
+                if encoding == "string-array":
+                    return gather(node.asstr())
+                missing = np.nan if node.attrs.get("na-value") == "NaN" else pd.NA
+                values = pd.array(
+                    gather(node["values"].asstr()), dtype=pd.StringDtype(na_value=missing)
+                )
+                values[gather(node["mask"])] = missing
+                return values
             # Preserve categorical, nullable and other AnnData encodings.
             return read_elem(node)[rows]
 

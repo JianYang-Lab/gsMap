@@ -17,7 +17,6 @@ from pathlib import Path
 import anndata as ad
 import numpy as np
 import pandas as pd
-import pyranges1 as pr
 import scipy.sparse
 from rich.progress import (
     BarColumn,
@@ -175,31 +174,25 @@ class LDScorePipeline:
         logger.info(f"Loading mapping data from: {self.config.mapping_file}")
 
         if self.config.mapping_type == "bed":
-            # Use pyranges1 to read standard BED file
             try:
-                bed_df = pr.read_bed(str(self.config.mapping_file)).copy()
-
-                # Convert pyranges1 BED format to expected format
-                # Standard BED columns: Chromosome, Start, End, Name, Score, Strand
-                # Expected format: Feature, Chromosome, Start, End, [Score], [Strand]
-
-                if "Name" not in bed_df.columns:
+                bed_df = pd.read_csv(
+                    self.config.mapping_file,
+                    sep="\t",
+                    header=None,
+                    comment="#",
+                    dtype={0: str, 3: str},
+                    keep_default_na=False,
+                ).iloc[:, :6]
+                if bed_df.shape[1] < 4:
                     raise ValueError(
-                        f"BED file {self.config.mapping_file} has no 'Name' column "
-                        "(4th column); expected BED6 without a header line (chr, start, end, name, score, strand)."
+                        f"BED file {self.config.mapping_file} needs at least 4 columns"
                     )
-
-                # Rename 'Name' to 'Feature' for internal use
-                bed_df = bed_df.rename(columns={"Name": "Feature"})
-
-                # Ensure required columns exist
-                required_cols = ["Chromosome", "Start", "End", "Feature"]
-                if not all(col in bed_df.columns for col in required_cols):
-                    raise ValueError(
-                        f"BED file {self.config.mapping_file} lacks columns {required_cols} "
-                        "after parsing; expected BED6 without a header line (chr, start, end, name, score, strand)."
-                    )
-
+                bed_df.columns = ["Chromosome", "Start", "End", "Feature", "Score", "Strand"][
+                    : bed_df.shape[1]
+                ]
+                for col in ("Start", "End"):
+                    if not pd.api.types.is_integer_dtype(bed_df[col]):
+                        raise ValueError(f"BED {col} must contain integer coordinates")
                 logger.info(f"Successfully loaded BED file: {len(bed_df)} features")
                 logger.info(f"Columns: {list(bed_df.columns)}")
                 return bed_df

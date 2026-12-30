@@ -1,7 +1,6 @@
 import numpy as np
 import torch
 import torch.nn.functional as F
-from einops import repeat
 from torch import nn
 
 
@@ -146,7 +145,7 @@ class GeneModuleFormer(nn.Module):
         auto_fold = self.moduler(x)
         b, _, _ = auto_fold.shape
         auto_fold = self.pe(auto_fold)
-        cls_tokens = repeat(self.cls_token, "() n d -> b n d", b=b)
+        cls_tokens = self.cls_token.expand(b, -1, -1)
         auto_fold = torch.cat([cls_tokens, auto_fold], dim=1)
         auto_fold = self.expand(auto_fold)
         rep = self.module(auto_fold)

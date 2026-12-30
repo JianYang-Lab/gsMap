@@ -14,6 +14,7 @@ import numpy as np
 import scipy.sparse as sp
 from anndata.io import read_elem, sparse_dataset
 
+from gsMap.config.utils import h5ad_index_length
 from gsMap.utils.expression_qc import canonical_expression_block
 from gsMap.utils.h5ad import read_obsm_rows
 
@@ -66,8 +67,7 @@ class SectionDataSource:
             raise ValueError("cell_qc_min_counts must be finite and nonnegative")
         with h5py.File(self.path, "r") as handle:
             var = read_elem(handle["var"])
-            obs_key = handle["obs"].attrs["_index"]
-            self.n_source_rows = len(handle["obs"][obs_key])
+            self.n_source_rows = h5ad_index_length(handle["obs"])
         self.gene_columns = np.flatnonzero(~var.index.str.match(re.compile(GENE_EXCLUSION, re.I)))
         names = ad.AnnData(var=var.iloc[self.gene_columns].copy())
         names.var_names_make_unique()

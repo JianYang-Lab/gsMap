@@ -44,6 +44,20 @@ def make_catalog(tmp_path, members=None):
     return catalog
 
 
+def test_mirror_uses_checked_in_digest_and_reuses_verified_cache(tmp_path, monkeypatch):
+    catalog = make_catalog(tmp_path)
+    calls = []
+
+    def download(url, output):
+        calls.append(url)
+        output.write_bytes((tmp_path / "bundle.tar.gz").read_bytes())
+
+    monkeypatch.setattr("tests.tools.fetch_resources.download", download)
+    for _ in range(2):
+        fetch(str(catalog), tmp_path / "out", ["toy"], base_url="https://mirror.test/r1/")
+    assert calls == ["https://mirror.test/r1/bundle.tar.gz"]
+
+
 def test_existing_extraction_is_reverified(tmp_path):
     catalog = make_catalog(tmp_path)
     destination = tmp_path / "extracted"

@@ -134,7 +134,7 @@ def test_removed_axis_parameter_is_not_accepted(cls):
 
 @pytest.mark.parametrize("command", ["quick-mode", "find-latent", "latent-to-gene"])
 def test_removed_axis_flag_is_not_advertised_or_accepted(command):
-    from click import Context
+    from typer import Context
     from typer.main import get_command
     from typer.testing import CliRunner
 

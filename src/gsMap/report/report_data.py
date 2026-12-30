@@ -92,7 +92,9 @@ def _read_report_csv(path: Path, *, labels=(), **kwargs) -> pd.DataFrame:
             return cached
     return pd.read_csv(
         path,
-        converters={label: lambda value: value if value else np.nan for label in labels},
+        dtype=dict.fromkeys(labels, str),
+        keep_default_na=False,
+        na_values=[""],
         **kwargs,
     )
 

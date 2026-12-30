@@ -146,6 +146,7 @@ def test_torch_addmm_overwrites_poisoned_output_and_preserves_previous_batch(
     np.testing.assert_allclose(second.numpy(), weight @ (marker + 1), rtol=2e-6, atol=2e-6)
 
 
+@pytest.mark.gpu
 def test_torch_dlpack_gpu_stream_dependency_and_lifetime():
     torch = pytest.importorskip("torch")
     if not torch.cuda.is_available() or ldscore_backend.jax.default_backend() != "gpu":
@@ -557,6 +558,25 @@ def test_noncontiguous_chunk_progress_counts_rows_not_source_span():
     assert len(added) == 1
 
 
+@pytest.mark.timeout(10)
+def test_stream_propagates_source_failure_without_waiting_for_missing_chunks():
+    class Processor:
+        total_chunks = 3
+
+        def _fetch_ldscore_chunk(self, chunk_idx):
+            raise ValueError("bad input")
+
+    stream = LDScoreStream(Processor())
+    stream.start()
+    try:
+        with pytest.raises(RuntimeError, match="bad input") as error:
+            stream.get_result()
+        assert isinstance(error.value.__cause__, ValueError)
+    finally:
+        stream.close()
+    assert not any(worker.is_alive() for worker in stream.workers)
+
+
 def test_stream_close_unblocks_a_full_result_queue():
     fetched = threading.Event()
 
@@ -602,6 +622,8 @@ def test_parallel_transforms_are_published_in_chunk_order():
     assert stream._publish_transformed_in_order(result(0))
 
     assert [stream.get_result()["chunk_idx"] for _ in range(3)] == [0, 1, 2]
+    with pytest.raises(StopIteration):
+        stream.get_result()
 
 
 def test_prepare_ldscore_backend_follows_shared_use_gpu(monkeypatch):

@@ -11,8 +11,6 @@ from functools import wraps
 from importlib.metadata import PackageNotFoundError, distribution
 from typing import Annotated, Any, get_args, get_origin
 
-import pyfiglet
-
 from gsMap.logging_config import resolve_project_dir_from_kwargs, stage_logging
 from gsMap.resource_usage import track_resource_usage as track_resource_usage
 
@@ -22,13 +20,17 @@ logger = logging.getLogger("gsMap")
 def show_banner(command_name: str, version: str = "unknown"):
     """Display gsMap banner and version information."""
     command_name = command_name.replace("_", " ")
-    gsMap_main_logo = pyfiglet.figlet_format(
-        "gsMap",
-        font="doom",
-        width=80,
-        justify="center",
-    ).rstrip()
-    print(gsMap_main_logo, flush=True)
+    logo = (
+        "                                   ___  ___\n"
+        "                                   |  \\/  |\n"
+        "                          __ _ ___ | .  . | __ _ _ __\n"
+        "                         / _` / __|| |\\/| |/ _` | '_ \\\n"
+        "                        | (_| \\__ \\| |  | | (_| | |_) |\n"
+        "                         \\__, |___/\\_|  |_/\\__,_| .__/\n"
+        "                          __/ |                 | |\n"
+        "                         |___/                  |_|\n"
+    )
+    print(logo, end="", flush=True)
     version_number = "Version: " + version
     print(version_number.center(80), flush=True)
     print("=" * 80, flush=True)

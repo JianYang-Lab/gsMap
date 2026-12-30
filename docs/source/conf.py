@@ -80,7 +80,6 @@ extensions = [
     "sphinxarg.ext",
     "nbsphinx",
     "myst_parser",
-    # "sphinx_charts.charts",
     "sphinxcontrib.jquery",
     "sphinx_inline_tabs",
     "sphinxcontrib.mermaid",
@@ -94,8 +93,6 @@ exclude_patterns = []
 
 # html_theme = 'alabaster'
 # html_theme = 'classic'
-# html_theme = 'sphinx_rtd_theme'
-# html_theme = "pydata_sphinx_theme"
 html_theme = "furo"
 html_static_path = ["_static"]
 templates_path = ["_templates"]

@@ -203,7 +203,11 @@ def test_ci_and_downloader_use_the_documented_public_catalog():
     expected = f"{catalog['base_url'].rstrip('/')}/catalog.json"
     assert DEFAULT_CATALOG == expected
     workflow = yaml.safe_load((REPO / ".github/workflows/test_linux.yml").read_text())
-    assert workflow["jobs"]["test"]["env"]["TEST_DATA_CATALOG"] == expected
+    job = workflow["jobs"]["integration"]
+    assert job["env"]["DATA_BASE"].endswith("/gsMap/gsMap3D-r1")
+    assert any(
+        "--catalog docs/resource_catalog.json" in step.get("run", "") for step in job["steps"]
+    )
 
 
 def test_downloads_has_two_sections_and_expandable_verification():

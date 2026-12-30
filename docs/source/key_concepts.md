@@ -213,9 +213,9 @@ The input ST data must be an h5ad file containing at least the gene expression m
 - **Annotations**: Optionally, the h5ad file may include spot (cell) annotations in the `obs` attribute.
 
 ```python
-import scanpy as sc
+import anndata as ad
 
-adata = sc.read_h5ad("example_data/mouse-e16-mosta/ST/E16.5_E1S1.MOSTA.h5ad")
+adata = ad.read_h5ad("example_data/mouse-e16-mosta/ST/E16.5_E1S1.MOSTA.h5ad")
 
 print(adata.layers["count"].shape)
 print(adata.obsm["spatial"].shape)

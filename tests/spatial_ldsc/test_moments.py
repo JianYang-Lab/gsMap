@@ -489,7 +489,7 @@ def test_general_fallback():
 
 
 def test_moment_cli_controls():
-    import click
+    import typer
     from typer.main import get_command
 
     from gsMap.cli import app
@@ -499,12 +499,12 @@ def test_moment_cli_controls():
     for command_name in ("spatial-ldsc", "quick-mode"):
         command = get_command(app).commands[command_name]
         options = {p.name: p for p in command.params}
-        with click.Context(command) as ctx:
+        with typer.Context(command) as ctx:
             option = options["ldsc_regression_backend"]
             assert option.get_default(ctx) == "auto"
             for value in ("jax", "moments"):
                 assert option.process_value(ctx, value) == value
-            with pytest.raises(click.BadParameter):
+            with pytest.raises(typer.BadParameter):
                 option.process_value(ctx, "typo")
 
 
@@ -585,6 +585,7 @@ def test_failure_discards_partial_results(tmp_path, monkeypatch):
     assert not list(tmp_path.glob("*.partial*"))
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(os.environ.get("JAX_PLATFORMS") != "cuda", reason="CUDA opt-in required")
 def test_direct_csr_dispatch_requires_compact_v100_panel(monkeypatch):
     import torch
@@ -618,6 +619,7 @@ def test_direct_csr_dispatch_requires_compact_v100_panel(monkeypatch):
     assert not _use_direct_csr(panel, backend)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(os.environ.get("JAX_PLATFORMS") != "cuda", reason="CUDA opt-in required")
 def test_direct_csr_matches_double_reference_with_empty_odd_and_tail_rows(monkeypatch):
     from gsMap.spatial_ldsc.backends.gpu_moments import _multiply_csr, _use_direct_csr
@@ -644,6 +646,7 @@ def test_direct_csr_matches_double_reference_with_empty_odd_and_tail_rows(monkey
         ld.close()
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(os.environ.get("JAX_PLATFORMS") != "cuda", reason="CUDA opt-in required")
 @pytest.mark.parametrize(
     ("blocks", "cells", "traits"),

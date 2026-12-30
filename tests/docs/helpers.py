@@ -3,7 +3,7 @@
 import ast
 import shlex
 
-from click import Context, UsageError
+from typer import Context, TyperException
 from typer.main import get_command
 
 from gsMap.cli import app
@@ -43,7 +43,7 @@ def cli_settings(code):
         with Context(command) as context:
             try:
                 values, extra, _ = command.make_parser(context).parse_args(argv[index:])
-            except UsageError as error:
+            except TyperException as error:
                 raise ValueError(f"Invalid arguments for {name}: {error}") from error
         if extra:
             raise ValueError(f"Unexpected arguments for {name}: {extra}")

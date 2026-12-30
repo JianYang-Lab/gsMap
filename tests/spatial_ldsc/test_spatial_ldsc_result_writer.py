@@ -258,11 +258,13 @@ def test_slow_output_is_bounded_and_does_not_block_initial_dispatch(tmp_path, mo
 def test_async_output_owns_inputs_and_flushes_final_tail(tmp_path):
     writer = ResultWriter(_config(), "trait", tmp_path, 2, 1, 2, output_batch_rows=100)
     betas, ses = np.array([1.0, 2.0]), np.ones(2)
-    names = pd.Index(["a", "b"])
+    raw_names = np.array(["a", "b"], dtype=object)
+    names = pd.Index(raw_names, dtype=object, copy=False)
     writer.add_chunk_result(0, betas, ses, names, 0, 2)
     betas[:] = 999
     ses[:] = 999
-    names.values[:] = "changed"
+    raw_names[:] = "changed"
+    assert names.tolist() == ["changed", "changed"]
     result = pd.read_csv(writer.finalize())
     assert result.spot.tolist() == ["a", "b"]
     np.testing.assert_array_equal(result.beta, [1, 2])

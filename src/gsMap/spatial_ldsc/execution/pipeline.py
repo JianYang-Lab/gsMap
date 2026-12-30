@@ -135,6 +135,7 @@ class LDScoreStream:
             else None
         )
         self.source_chunks_loaded = 0
+        self.results_consumed = 0
         self.source_progress_lock = threading.Lock()
         self.publish_condition = threading.Condition()
         self.pending_transforms: dict[int, dict] = {}
@@ -370,14 +371,9 @@ class LDScoreStream:
         )
         self.exception_queue.put((worker_id, exception, error_trace))
         self.has_error.set()
-        self._put_result_until_stopped(
-            {
-                "chunk_idx": chunk_idx,
-                "worker_id": worker_id,
-                "success": False,
-                "error": str(exception),
-            }
-        )
+        # A failed chunk leaves a permanent gap in ordered output. Do not
+        # block trying to publish an error into a potentially full queue.
+        self.stop_workers.set()
 
     def _put_result_until_stopped(self, result: dict) -> bool:
         """Publish a result without trapping the source behind a failed consumer."""
@@ -390,7 +386,29 @@ class LDScoreStream:
         return False
 
     def get_result(self):
-        return self.result_queue.get()
+        """Read directly from the stream, surfacing worker failures while waiting."""
+        while True:
+            self.check_errors()
+            if self.results_consumed == self.total_chunks:
+                raise StopIteration
+            if self.stop_workers.is_set():
+                self.check_errors()
+                raise RuntimeError("LD-score stream closed before all results were read")
+            try:
+                result = self.result_queue.get(timeout=0.1)
+            except queue.Empty:
+                if not self.started:
+                    raise RuntimeError("LD-score stream has not been started") from None
+                if not any(worker.is_alive() for worker in self.workers):
+                    self.check_errors()
+                    # A producer may have published just after the timeout.
+                    if self.result_queue.empty():
+                        raise RuntimeError(
+                            "LD-score workers exited before producing all results"
+                        ) from None
+                continue
+            self.results_consumed += 1
+            return result
 
     def get_queue_sizes(self):
         with self.source_progress_lock:

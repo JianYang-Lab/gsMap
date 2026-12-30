@@ -3,6 +3,7 @@
 import logging
 
 import anndata as ad
+import numba
 import numpy as np
 import scanpy as sc
 
@@ -38,7 +39,16 @@ def _calculate_umap_from_embeddings(
         )
 
     logger.info(f"Calculating UMAP for {embedding_key} with {adata.n_obs} spots using scanpy...")
-    sc.pp.neighbors(adata, use_rep=embedding_key)
+    # Scanpy 1.13 defaults to up to four jobs, but a report worker may have
+    # only one Numba thread. PyNNDescent cannot exceed that limit.
+    if hasattr(sc.settings, "override"):
+        from anndata.acc import A
+
+        jobs = min(sc.settings.n_jobs, numba.get_num_threads())
+        with sc.settings.override(n_jobs=jobs):
+            sc.pp.neighbors(adata, use=A.obsm[embedding_key])
+    else:  # Scanpy 1.12 on Python 3.12 has a single-job default.
+        sc.pp.neighbors(adata, use_rep=embedding_key)
     sc.tl.umap(adata)
 
     coordinates = np.asarray(adata.obsm["X_umap"]).copy()

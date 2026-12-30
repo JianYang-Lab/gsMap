@@ -182,12 +182,10 @@ The `concatenated_latent_adata.h5ad` file contains three QC metrics in `adata.ob
 These metrics can be used to identify spots with poor homogeneous neighbor coverage:
 
 ```python
-import scanpy as sc
+import anndata as ad
 
 # Load the concatenated latent adata
-adata = sc.read_h5ad(
-    "results/visium-coronal/latent_to_gene/concatenated_latent_adata.h5ad"
-)
+adata = ad.read_h5ad("results/visium-coronal/latent_to_gene/concatenated_latent_adata.h5ad")
 
 # Check median cell similarity distribution
 print(adata.obs["gsMap_homo_cell_sims_median"].describe())

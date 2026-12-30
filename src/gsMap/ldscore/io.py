@@ -10,7 +10,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from pandas_plink import read_plink1_bin
 
 logger = logging.getLogger(__name__)
 
@@ -129,20 +128,32 @@ class PlinkBEDReader:
 
         reader_started = time.perf_counter()
         logger.info("Loading PLINK files from: %s", bfile_prefix)
-        with warnings.catch_warnings():
-            warnings.filterwarnings(
-                "ignore", message=".*delim_whitespace.*", category=FutureWarning
-            )
-            self.G = read_plink1_bin(bed_path, bim_path, fam_path, verbose=False)
+        from bed_reader import open_bed
 
-        self.n_original = self.G.sizes["sample"]
-        self.m_original = self.G.sizes["variant"]
-        self.snp_ids_original = pd.Index(self.G.snp.values)
+        # Keep genetic map precision (bed-reader's default cM dtype is float32).
+        # A1 has historically denoted the counted allele, BIM column six.
+        bim = pd.read_csv(
+            bim_path,
+            sep=r"\s+",
+            names=["CHR", "SNP", "CM", "BP", "A2", "A1"],
+            dtype={"CHR": str, "SNP": str, "CM": np.float64, "BP": np.int64, "A2": str, "A1": str},
+            keep_default_na=False,
+        )
+        self.fam = pd.read_csv(
+            fam_path,
+            sep=r"\s+",
+            names=["fid", "iid", "father", "mother", "gender", "trait"],
+            dtype=str,
+            keep_default_na=False,
+        )
+        self.n_original = len(self.fam)
+        self.m_original = len(bim)
+        self.snp_ids_original = pd.Index(bim["SNP"])
         logger.info("Loaded metadata: %d SNPs × %d individuals", self.m_original, self.n_original)
 
         metadata_mask = np.ones(self.m_original, dtype=bool)
         if snps_only:
-            snp_mask = biallelic_snp_mask(self.G.a0.values, self.G.a1.values)
+            snp_mask = biallelic_snp_mask(bim["A2"].to_numpy(), bim["A1"].to_numpy())
             metadata_mask &= snp_mask
             logger.info(
                 "SNP-only filter before BED decoding: retained %d; removed %d indels/non-SNPs",
@@ -157,17 +168,24 @@ class PlinkBEDReader:
                 int(allow_mask.sum()),
                 self.m_original,
             )
-        if not np.all(metadata_mask):
-            self.G = self.G.isel(variant=metadata_mask)
-        if self.G.sizes["variant"] == 0:
+        selected = np.flatnonzero(metadata_mask)
+        if not selected.size:
             raise ValueError("No variants remain after SNP-only/allow-list filtering")
 
         logger.info(
             "Reading genotype matrix once for QC and standardization: %d SNPs",
-            self.G.sizes["variant"],
+            selected.size,
         )
         decode_started = time.perf_counter()
-        raw_genotypes = np.asarray(self.G.values, dtype=np.float32)
+        with open_bed(
+            bed_path,
+            count_A1=False,
+            iid_count=self.n_original,
+            sid_count=self.m_original,
+        ) as bed:
+            raw_genotypes = bed.read(
+                index=np.s_[:, selected], dtype="float32", order="C", num_threads=1
+            )
         decode_seconds = time.perf_counter() - decode_started
         statistics_started = time.perf_counter()
         statistics = calculate_variant_statistics(raw_genotypes)
@@ -206,13 +224,18 @@ class PlinkBEDReader:
             filtered_genotypes = raw_genotypes
         else:
             filtered_genotypes = np.ascontiguousarray(raw_genotypes[:, valid])
-        self.G = self.G.isel(variant=valid)
         self.maf = statistics.maf[valid]
         self.mac = statistics.mac[valid]
         self.called_samples = statistics.called_samples[valid]
-        self.n = self.G.sizes["sample"]
-        self.m = self.G.sizes["variant"]
-        self._sync_metadata()
+        self.n = self.n_original
+        self.m = int(valid.sum())
+        self.bim = bim.iloc[selected[valid]].reset_index(drop=True)[
+            ["CHR", "SNP", "CM", "BP", "A1", "A2"]
+        ]
+        self.bim["i"] = np.arange(self.m)
+        self.bim["MAF"] = self.maf
+        self.bim["MAC"] = self.mac
+        self.bim["N_CALLED"] = self.called_samples
 
         self.genotypes: np.ndarray | None = None
         standardize_started = time.perf_counter()
@@ -236,30 +259,4 @@ class PlinkBEDReader:
             decode_seconds,
             statistics_seconds,
             standardize_seconds,
-        )
-
-    def _sync_metadata(self) -> None:
-        self.bim = pd.DataFrame(
-            {
-                "CHR": self.G.chrom.values,
-                "SNP": self.G.snp.values,
-                "CM": self.G.cm.values,
-                "BP": self.G.pos.values,
-                "A1": self.G.a1.values,
-                "A2": self.G.a0.values,
-                "i": np.arange(self.m),
-                "MAF": self.maf,
-                "MAC": self.mac,
-                "N_CALLED": self.called_samples,
-            }
-        )
-        self.fam = pd.DataFrame(
-            {
-                "fid": self.G.fid.values,
-                "iid": self.G.iid.values,
-                "father": self.G.father.values,
-                "mother": self.G.mother.values,
-                "gender": self.G.gender.values,
-                "trait": self.G.trait.values,
-            }
         )

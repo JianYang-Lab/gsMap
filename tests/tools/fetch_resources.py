@@ -88,7 +88,7 @@ def verify_extraction(output):
         raise ValueError(f"Extracted file inventory differs from SHA256SUMS: {output}")
 
 
-def fetch(catalog_location, destination, identifiers):
+def fetch(catalog_location, destination, identifiers, *, base_url=None):
     local = Path(catalog_location)
     if local.is_file():
         catalog = json.loads(local.read_text())
@@ -129,7 +129,9 @@ def fetch(catalog_location, destination, identifiers):
         if not archive_path.exists() or digest(archive_path) != entry["sha256"]:
             with tempfile.TemporaryDirectory(dir=cache, prefix=f".{identifier}-") as temporary:
                 partial = Path(temporary) / "bundle.tar.gz"
-                if local.is_file():
+                if base_url:
+                    download(f"{base_url.rstrip('/')}/{relative}", partial)
+                elif local.is_file():
                     shutil.copyfile(local.parent / entry["path"], partial)
                 else:
                     download(entry["url"], partial)
@@ -182,7 +184,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--catalog", default=DEFAULT_CATALOG, help="Public URL or an offline catalog.json"
     )
+    parser.add_argument("--base-url", help="Mirror for archives; keep checksums from the catalog")
     parser.add_argument("--destination", type=Path, default=Path("resources"))
     parser.add_argument("identifiers", nargs="+")
     args = parser.parse_args()
-    fetch(args.catalog, args.destination, args.identifiers)
+    fetch(args.catalog, args.destination, args.identifiers, base_url=args.base_url)

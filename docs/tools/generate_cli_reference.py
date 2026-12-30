@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from click import Context
+from typer import Context
 from typer.main import get_command
 
 from gsMap.cli import app

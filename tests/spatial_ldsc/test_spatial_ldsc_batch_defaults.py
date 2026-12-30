@@ -3,8 +3,8 @@
 from dataclasses import fields
 from types import SimpleNamespace
 
-import click
 import pytest
+import typer
 from typer.main import get_command
 from typer.testing import CliRunner
 
@@ -58,20 +58,20 @@ def test_python_batch_override():
 def test_cli_batch_default_and_override(command_name):
     command = get_command(app).commands[command_name]
     workers = next(p for p in command.params if p.name == "ldsc_compute_workers")
-    with click.Context(command) as context:
+    with typer.Context(command) as context:
         assert workers.get_default(context) is None
         assert workers.process_value(context, "24") == 24
-        with pytest.raises(click.BadParameter):
+        with pytest.raises(typer.BadParameter):
             workers.process_value(context, "0")
     parameter = next(p for p in command.params if p.name == "spots_per_chunk_quick_mode")
-    with click.Context(command) as context:
+    with typer.Context(command) as context:
         assert parameter.get_default(context) is None
         assert parameter.show_default == "auto: CPU=400, GPU=100 or 128"
         assert parameter.process_value(context, "50") == 50
         assert parameter.process_value(context, "100") == 100
         assert parameter.process_value(context, "400") == 400
         assert parameter.process_value(context, "1") == 1
-        with pytest.raises(click.BadParameter):
+        with pytest.raises(typer.BadParameter):
             parameter.process_value(context, "0")
 
 
@@ -181,12 +181,12 @@ def test_quick_mode_passes_batch_policy_to_spatial_ldsc(tmp_path, monkeypatch, r
 def test_cli_multi_gpu_controls(command_name):
     command = get_command(app).commands[command_name]
     parameters = {parameter.name: parameter for parameter in command.params}
-    with click.Context(command) as context:
+    with typer.Context(command) as context:
         assert parameters["ldsc_num_gpus"].get_default(context) == 1
         assert parameters["ldsc_num_gpus"].process_value(context, "8") == 8
         assert parameters["ldsc_share_ld"].get_default(context) is True
         assert parameters["ldsc_trait_batch_size"].get_default(context) == 4
-        with pytest.raises(click.BadParameter):
+        with pytest.raises(typer.BadParameter):
             parameters["ldsc_num_gpus"].process_value(context, "0")
 
 

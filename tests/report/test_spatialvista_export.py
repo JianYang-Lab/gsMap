@@ -260,7 +260,7 @@ def test_export_flag_requires_export_for_report_completion(project):
 
 
 def test_report_config_and_cli_defaults():
-    from click import Context
+    from typer import Context
     from typer.main import get_command
 
     runner = CliRunner()
@@ -279,7 +279,7 @@ def test_report_config_and_cli_defaults():
     flag = next(param for param in command.params if param.name == "export_spatialvista")
     assert flag.default is True
     limit = next(param for param in command.params if param.name == "spatialvista_max_spots")
-    assert limit.type.convert("20000", limit, Context(command)) == 20000
+    assert limit.process_value(Context(command), "20000") == 20000
 
 
 def test_report_completion_detects_changed_export_settings(project):

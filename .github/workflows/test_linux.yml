@@ -8,109 +8,139 @@ on:
     - cron: "0 0 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  MPLBACKEND: Agg
+  JAX_PLATFORMS: cpu
+  COLUMNS: 120
+  OMP_NUM_THREADS: 1
+  OPENBLAS_NUM_THREADS: 1
+
 jobs:
-  test:
+  quality:
     runs-on: ubuntu-latest
-    # Cap the job so a hung step fails fast instead of running to the 6h ceiling.
-    timeout-minutes: 60
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv lock --check
+      - run: uvx ruff@0.17.8 check src tests docs/tools .github/scripts
+      - run: uvx ruff@0.17.8 format --check src tests docs/tools .github/scripts
 
-    defaults:
-      run:
-        shell: bash -e {0} # -e to fail on error
+  wheel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+      - run: uv build --no-sources
+      - run: uvx twine check --strict dist/*
+      - name: Smoke test the published dependency metadata outside the checkout
+        run: |
+          uv venv --python 3.13
+          uv pip install --torch-backend=cpu dist/*.whl
+          uv pip check
+          cd "$RUNNER_TEMP"
+          "$GITHUB_WORKSPACE/.venv/bin/gsmap" --help
+          "$GITHUB_WORKSPACE/.venv/bin/python" - <<'PY'
+          from bed_reader import open_bed
+          from ruranges.numpy import overlaps
+          from gsMap.ldscore.pipeline import LDScorePipeline
 
+          assert callable(open_bed) and callable(overlaps)
+          PY
+
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.12", "3.13"]
-
-    name: Python ${{ matrix.python }} integration
-
-    env:
-      PYTHON: ${{ matrix.python }}
-      TEST_DATA_CATALOG: https://yanglab.westlake.edu.cn/data/gsMap/gsMap3D-r1/catalog.json
-      TEST_DATA_DIR: ${{ github.workspace }}/resources/ci-test-data
-      WORK_DIR: ${{ github.workspace }}/gsmap_workdir
-
+        python: ["3.12", "3.13", "3.14", "3.15"]
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-
-      - name: "Set up Python"
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: ${{ matrix.python }}
-
-      - name: Install dependencies
+      - name: HDF5 headers for source builds
+        if: matrix.python == '3.15'
+        run: sudo apt-get update && sudo apt-get install -y libhdf5-dev pkg-config
+      - run: uv sync --locked --extra cpu --group tests
+      - name: Fast tests (no data download)
         run: |
-          # `tests` is a dependency-group (PEP 735); CPU torch since the runner has no GPU.
-          uv pip install --system --torch-backend=cpu -e . --group tests
-
-      - name: Build distribution packages
-        run: |
-          uv build
-          ls -lh dist
-
-      - name: Verify built packages
-        run: |
-          python -m pip install twine
-          twine check dist/*
-
-      - name: Store distribution packages
-        uses: actions/upload-artifact@v4
+          uv run --no-sync pytest -m 'not real_data and not gpu and not benchmark' \
+            -x --tb=short --timeout=180 --timeout-method=thread --junitxml=unit.xml \
+            --cov=gsMap --cov-report=xml
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
         with:
-          name: python-package-distributions-py${{ matrix.python }}
-          path: dist/
-
-      - name: Create workdir
-        run: |
-          mkdir -p $WORK_DIR
-          echo "Created workdir: $WORK_DIR"
-
-      - name: Cache test data
-        uses: actions/cache@v3
-        id: cache-test-data
-        with:
-          path: ${{ env.TEST_DATA_DIR }}
-          key: gsmap3d-ci-test-data-r1-sha256
-
-      - name: Download and extract test data
-        run: |
-          python tests/tools/fetch_resources.py \
-              --catalog "$TEST_DATA_CATALOG" \
-              --destination resources ci-test-data
-
-      - name: Run pytest
-        env:
-          MPLBACKEND: agg
-          COLUMNS: 120
-        run: |
-          python -m pytest tests --cov=src \
-              --junitxml=junit.xml -o junit_family=legacy \
-              --cov-report=term-missing \
-              --cov-report=xml \
-              --cov-config=.coveragerc \
-              -v -s --color=yes \
-              --timeout=600 --timeout-method=thread \
-              --run-real-data \
-              --work-dir=$WORK_DIR \
-              --test-data=$TEST_DATA_DIR
-
-      - uses: codecov/codecov-action@v4
+          name: unit-${{ matrix.python }}
+          path: unit.xml
+      - uses: codecov/codecov-action@v7.2.0
+        if: matrix.python == '3.13'
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
-          files: ./coverage.xml
+          files: coverage.xml
           fail_ci_if_error: false
 
-      - name: Upload test results to Codecov
-        if: ${{ !cancelled() }}
-        uses: codecov/codecov-action@v5
+  integration:
+    needs: unit
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.13"]' || github.event_name == 'push' && '["3.12","3.15"]' || '["3.12","3.13","3.14","3.15"]') }}
+    env:
+      DATA_BASE: https://yanglab-obs.lab.westlake.edu.cn/public/gsMap/gsMap3D-r1
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          report_type: test_results
+          python-version: ${{ matrix.python }}
+      - name: HDF5 headers for source builds
+        if: matrix.python == '3.15'
+        run: sudo apt-get update && sudo apt-get install -y libhdf5-dev pkg-config
+      - run: uv sync --locked --extra cpu --group tests
+      - uses: actions/cache@v6.1.0
+        with:
+          path: resources/.downloads
+          key: ci-archive-${{ hashFiles('docs/resource_catalog.json') }}
+      - name: Verify cached or fresh archive against the checked-in digest
+        run: |
+          uv run --no-sync python tests/tools/fetch_resources.py --catalog docs/resource_catalog.json \
+            --base-url "$DATA_BASE" --destination resources ci-test-data
+      - run: |
+          uv run --no-sync pytest -m 'real_data and not gpu' --run-real-data \
+            --test-data="$PWD/resources/ci-test-data" --work-dir="$RUNNER_TEMP/analysis" \
+            -x --timeout=600 --timeout-method=thread --tb=short --junitxml=integration.xml
+      - uses: actions/upload-artifact@v7.0.2
+        if: always()
+        with:
+          name: integration-${{ matrix.python }}
+          path: integration.xml
+
+  compatibility:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        resolution: [highest, lowest-direct]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+      - run: |
+          uv venv
+          uv pip install --torch-backend=cpu --resolution ${{ matrix.resolution }} -e . --group tests
+          uv pip check
+          .venv/bin/python -m pytest -x --tb=short -m 'not real_data and not gpu and not benchmark' --timeout=180 --timeout-method=thread

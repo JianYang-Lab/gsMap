@@ -916,9 +916,9 @@ def prepare_trait_data(
     aligned = fast is not None and baseline_ld.index.is_unique
     if aligned:
         # Match Index.intersection's name when the input index names differ.
-        if baseline_ld.index.name != sumstats.index.name:
-            sumstats.index.name = None
         common_snps = sumstats.index
+        if baseline_ld.index.name != common_snps.name:
+            common_snps = common_snps.rename(None)
     else:
         common_snps = baseline_ld.index.intersection(sumstats.index)
     logger.info(f"Common SNPs: {len(common_snps)}")
@@ -944,6 +944,9 @@ def prepare_trait_data(
         trait_w_ld = w_ld.loc[common_snps]
         snp_positions = matrix_index.get_indexer(common_snps)
     trait_sumstats = sumstats if aligned else sumstats.loc[common_snps]
+    # pandas versions differ in whether .loc inherits the selector's name.
+    if trait_sumstats.index.name != sumstats.index.name:
+        trait_sumstats.index = trait_sumstats.index.rename(sumstats.index.name)
 
     # Prepare data dictionary
     data = {

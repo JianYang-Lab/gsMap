@@ -8,10 +8,8 @@ gsMap 1.x analyses are not affected: install `"gsMap<2"` to keep using them.
 
 ## Requirements
 
-- **Python 3.12 or later.** On Python 3.10 and 3.11, `pip install gsMap` keeps resolving to
-    gsMap 1.x.
-- **One compute backend.** PyTorch and JAX must use compatible runtimes; pick exactly one of
-    the `cpu`, `cuda126`, `cuda128`, `cuda130` or `tpu` extras ({doc}`install`).
+- **Python 3.12 or later.** Create a fresh environment for gsMap 2.0.
+- **One compute backend.** Follow the {doc}`install` instructions for CPU, GPU or TPU.
 
 ## Commands
 

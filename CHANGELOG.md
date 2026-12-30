@@ -5,8 +5,14 @@ Release notes on GitHub are generated from the section that matches each version
 
 <!-- release-notes-start -->
 
-## Unreleased
+## 2.0.0b4
 
+- Build custom LD matrices with the standard installation. gsMap now uses
+  `bed-reader` and `ruranges` instead of `pandas-plink` and `pyranges1`.
+- Test CPU workflows on Python 3.12–3.15. Report UMAP workers now respect
+  their thread limits when computing neighbors with Scanpy.
+- Support pandas 3 and newer AnnData string indices without changing pandas
+  options globally. Propagate LD worker failures to the consumer immediately.
 - Use native PyTorch for spatial graph normalization. This removes the
   PyTorch Geometric dependency and supports PyTorch 2.16 without TorchScript.
 - Shared CPU spatial LDSC now streams LD tiles across regression batches

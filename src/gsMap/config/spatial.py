@@ -10,6 +10,8 @@ from pathlib import Path
 import h5py
 import numpy as np
 
+from .utils import h5ad_index_length
+
 logger = logging.getLogger("gsMap.config")
 _validation_scope = ContextVar("gsmap_spatial_validation", default=None)
 PROBE_ROWS = 4096
@@ -80,9 +82,7 @@ def probe_coordinates(path, key, dataset_type):
             raise ValueError(
                 f"spatial3D requires XYZ coordinates (N×3), got {shape} in {path}; no artificial Z is added"
             )
-        index_key = handle["obs"].attrs.get("_index", "_index")
-        index = handle["obs"][index_key]
-        n_obs = index.shape[0] if isinstance(index, h5py.Dataset) else index["codes"].shape[0]
+        n_obs = h5ad_index_length(handle["obs"])
         if shape[0] != n_obs:
             raise ValueError(
                 f"Spatial coordinate rows {shape[0]} do not match n_obs={n_obs} in {path}"

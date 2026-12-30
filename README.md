@@ -1,22 +1,20 @@
 # gsMap
 
-|               |                                                                                                      |                |                                                                                                    |
-| ------------- | ---------------------------------------------------------------------------------------------------- | -------------- | -------------------------------------------------------------------------------------------------- |
-| __Version__   | [![PyPI version][pypi-badge]][pypi-url] [![Python][python-badge]][python-url]                        | __Status__     | [![Project Status][status-badge]][status-url] [![Maintenance][maintenance-badge]][maintenance-url] |
-| __Activity__  | [![GitHub commits][commits-badge]][commits-url] [![Last Commit][last-commit-badge]][last-commit-url] | __Quality__    | [![codecov][codecov-badge]][codecov-url] [![Ruff][ruff-badge]][ruff-url]                           |
-| __CI/CD__     | [![Docs][docs-badge]][docs-url] [![test][test-badge]][test-url]                                      | __Community__  | [![GitHub stars][stars-badge]][stars-url] [![GitHub forks][forks-badge]][forks-url]                |
-| __Downloads__ | [![Downloads][downloads-badge]][downloads-url]                                                       | __License__    | [![License: MIT][license-badge]][license-url] [![DOI][doi-badge]][doi-url]                         |
-| __Platform__  | [![Linux][linux-badge]][linux-url]                                                                   | __Contribute__ | [![Issues][issues-badge]][issues-url] [![PRs Welcome][pr-badge]][pr-url]                           |
+[![Latest release, including betas][release-badge]][release-url]
+[![Python 3.12–3.15][python-badge]][python-url]
+[![Documentation][docs-badge]][docs-url]
+[![Linux CI][test-badge]][test-url]
+[![Coverage][codecov-badge]][codecov-url]
+[![License: MIT][license-badge]][license-url]
 
 `gsMap` (**g**enetically informed **s**patial **map**ping of cells for complex traits)
 integrates spatial transcriptomics (ST) data with genome-wide association study (GWAS)
 summary statistics to map cells associated with human complex traits and diseases,
 in 2D tissue sections and in 3D tissues.
 
-> __Note — gsMap 2.0 is in beta.__ Install it with an explicit version, as shown in
-> [Installation](#%EF%B8%8F-installation). Until 2.0.0 is released, `pip install gsMap` without a
-> version still installs gsMap 1.x. Looking for gsMap 1.x? See
-> [Upgrading from gsMap 1.x](#-upgrading-from-gsmap-1x).
+> **gsMap 2.0 is in beta.** Use the [installation instructions](#%EF%B8%8F-installation)
+> to install the beta from [PyPI](https://pypi.org/project/gsMap/).
+> Already using gsMap 1.x? See the [upgrade guide](https://jianyang-lab.github.io/gsMap/upgrading.html).
 
 ______________________________________________________________________
 
@@ -73,23 +71,21 @@ ______________________________________________________________________
 
 ## 🛠️ Installation
 
-gsMap 2.x requires Python 3.12 or later on Linux. Choose exactly one compute backend:
+To try gsMap on a CPU, run:
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 uv venv --python 3.13
 source .venv/bin/activate
 
-# Choose exactly one command.
-uv pip install "gsMap[cpu]==2.0.0b3" "torch<2.16" --torch-backend=cpu
-uv pip install "gsMap[cuda128]==2.0.0b3" "torch<2.16" --torch-backend=cu128
-uv pip install "gsMap[cuda130]==2.0.0b3" "torch<2.16" --torch-backend=cu130
+uv pip install "gsMap[cpu]==2.0.0b4" --torch-backend=cpu
 
 gsmap --version
 ```
 
-The [Installation guide](https://jianyang-lab.github.io/gsMap/install.html)
-covers the CUDA 12.6 and TPU backends, Conda environments and installation from source.
+For GPU or TPU support, Conda, or installation from source, see the
+[installation guide](https://jianyang-lab.github.io/gsMap/install.html).
 
 ## ▶️ Quick start
 
@@ -148,6 +144,8 @@ ______________________________________________________________________
 
 ## 📝 How to Cite
 
+[![Nature paper DOI][doi-badge]][doi-url]
+
 If you use `gsMap` in your studies, please cite:
 
 - __gsMap__: Song, L., Chen, W., Hou, J., Guo, M. & Yang, J.
@@ -168,39 +166,17 @@ and [Nature Reviews Genetics](https://www.nature.com/articles/s41576-025-00877-4
 
 <!-- Badge links -->
 
-[codecov-badge]: https://codecov.io/gh/JianYang-Lab/gsMap/graph/badge.svg?token=NFZFXZIEUU
+[codecov-badge]: https://img.shields.io/codecov/c/github/JianYang-Lab/gsMap/main?logo=codecov&logoColor=white
 [codecov-url]: https://codecov.io/gh/JianYang-Lab/gsMap
-[commits-badge]: https://img.shields.io/github/commit-activity/m/JianYang-Lab/gsMap
-[commits-url]: https://github.com/JianYang-Lab/gsMap/commits/main
-[docs-badge]: https://github.com/JianYang-Lab/gsMap/actions/workflows/docs.yml/badge.svg
-[docs-url]: https://github.com/JianYang-Lab/gsMap/actions/workflows/docs.yml
+[docs-badge]: https://img.shields.io/github/actions/workflow/status/JianYang-Lab/gsMap/docs.yml?branch=main&label=docs&logo=readthedocs&logoColor=white
+[docs-url]: https://jianyang-lab.github.io/gsMap/
 [doi-badge]: https://img.shields.io/badge/DOI-10.1038%2Fs41586--025--08757--x-blue
 [doi-url]: https://doi.org/10.1038/s41586-025-08757-x
-[downloads-badge]: https://static.pepy.tech/badge/gsMap
-[downloads-url]: https://pepy.tech/project/gsMap
-[forks-badge]: https://img.shields.io/github/forks/JianYang-Lab/gsMap
-[forks-url]: https://github.com/JianYang-Lab/gsMap/network/members
-[issues-badge]: https://img.shields.io/github/issues/JianYang-Lab/gsMap
-[issues-url]: https://github.com/JianYang-Lab/gsMap/issues
-[last-commit-badge]: https://img.shields.io/github/last-commit/JianYang-Lab/gsMap
-[last-commit-url]: https://github.com/JianYang-Lab/gsMap/commits/main
-[license-badge]: https://img.shields.io/badge/License-MIT-yellow.svg
-[license-url]: https://opensource.org/licenses/MIT
-[linux-badge]: https://img.shields.io/badge/Linux-%E2%9C%93-success
-[linux-url]: https://github.com/JianYang-Lab/gsMap/actions/workflows/test_linux.yml
-[maintenance-badge]: https://img.shields.io/badge/Maintained%3F-yes-green.svg
-[maintenance-url]: https://github.com/JianYang-Lab/gsMap/graphs/commit-activity
-[pr-badge]: https://img.shields.io/badge/PRs-welcome-brightgreen.svg
-[pr-url]: https://github.com/JianYang-Lab/gsMap/pulls
-[pypi-badge]: https://img.shields.io/pypi/v/gsMap
-[pypi-url]: https://pypi.org/project/gsMap/
-[python-badge]: https://img.shields.io/pypi/pyversions/gsMap
-[python-url]: https://www.python.org
-[ruff-badge]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json
-[ruff-url]: https://github.com/astral-sh/ruff
-[stars-badge]: https://img.shields.io/github/stars/JianYang-Lab/gsMap
-[stars-url]: https://github.com/JianYang-Lab/gsMap/stargazers
-[status-badge]: https://www.repostatus.org/badges/latest/active.svg
-[status-url]: https://www.repostatus.org/#active
-[test-badge]: https://github.com/JianYang-Lab/gsMap/actions/workflows/test_linux.yml/badge.svg
+[license-badge]: https://img.shields.io/github/license/JianYang-Lab/gsMap?color=64748b
+[license-url]: https://github.com/JianYang-Lab/gsMap/blob/main/LICENSE
+[release-badge]: https://img.shields.io/github/v/release/JianYang-Lab/gsMap?include_prereleases&label=release&logo=github&color=2563eb
+[release-url]: https://github.com/JianYang-Lab/gsMap/releases
+[python-badge]: https://img.shields.io/badge/Python-3.12%E2%80%933.15-3776AB?logo=python&logoColor=white
+[python-url]: https://jianyang-lab.github.io/gsMap/install.html
+[test-badge]: https://img.shields.io/github/actions/workflow/status/JianYang-Lab/gsMap/test_linux.yml?branch=main&label=tests&logo=githubactions&logoColor=white
 [test-url]: https://github.com/JianYang-Lab/gsMap/actions/workflows/test_linux.yml

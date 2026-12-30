@@ -17,7 +17,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
-import scanpy as sc
 from jax import jit
 
 # Progress bar imports
@@ -725,7 +724,7 @@ class MarkerScoreCalculator:
         logger.info(f"Loading concatenated AnnData from {adata_path}")
         if not Path(adata_path).exists():
             raise FileNotFoundError(f"Concatenated AnnData not found: {adata_path}")
-        adata = sc.read_h5ad(adata_path)
+        adata = ad.read_h5ad(adata_path)
 
         # Load pre-calculated global statistics
         global_log_gmean, global_expr_frac = self.load_global_stats(mean_frac_path)

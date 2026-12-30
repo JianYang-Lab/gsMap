@@ -15,37 +15,39 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Operating System :: POSIX :: Linux",
 ]
-version = "2.0.0b3"
+version = "2.0.0b4"
 description = "Genetically informed spatial mapping of cells for complex traits"
 dependencies = [
-    "numpy ~= 2.2",
-    "pandas >= 2.0, < 3.0",
-    "scipy >= 1.11",
-    "matplotlib",
-    "tqdm",
-    "pyyaml",
-    "torch >=2.8, <3.0",
-    "pyranges1 ~= 1.3.2",
-    "pyfiglet",
-    "plotly",
-    "jinja2",
-    "joblib >= 1.4",
-    "scanpy >=1.11.0",
-    "pyarrow",
-    "numba >= 0.60",
+    # Numba 0.68 uses NumPy's pre-2.6 API. Revisit with the next Numba release.
+    "numpy >=2.3, <2.6",
+    "pandas>=3.0,<4",
+    "scipy>=1.16",
+    "scikit-learn>=1.7",
+    "threadpoolctl>=3.6",
+    "matplotlib>=3.10",
+    "pillow>=11",
+    "tqdm>=4.67",
+    "pyyaml>=6.0.2",
+    "torch>=2.8,<3",
+    "plotly>=6.0",
+    "jinja2>=3.1",
+    "joblib>=1.6",  # loky must not fork a live JAX runtime
+    "scanpy>=1.12",
+    "pyarrow>=21",
+    "numba >= 0.68.1",
     "jax >=0.7.2, <1.0.0",
-    "pandas_plink",
     "rich >= 14.1.0",
-    "anndata >= 0.8.0",
-    "h5py >= 3.0.0",
-    "psutil >= 5.8.0",
-    "typer ~= 0.20.0",
-    # typer 0.20 loses typer.Argument help text with click 8.5 (empty --help descriptions).
-    "click >=8.0, <8.5",
-    "einops",
+    "anndata>=0.12.10",
+    "h5py>=3.15",
+    "psutil>=7",
+    "typer>=0.32,<1",
     "distinctipy>=1.3.4",
+    "bed-reader>=1.3,<2",
+    "ruranges>=0.2.9,<0.3",
 ]
 
 [project.optional-dependencies]
@@ -81,30 +83,20 @@ tpu = [
 
 [dependency-groups]
 tests = [
-    "pytest>=7.0.0",
-    "pytest-cov>=4.0.0",
-    "pytest-timeout>=2.1.0",
-    "coverage",
+    "pytest>=9",
+    "pytest-cov>=7",
+    "pytest-timeout>=2.4",
+    "packaging>=25",
 ]
 
 doc = [
-    "sphinx",
+    "sphinx>=8.2",
     'sphinx-argparse',
     'sphinx-autobuild',
     'sphinx-autodoc-typehints',
-    'sphinx-basic-ng',
-    'sphinx-charts',
     'sphinx-copybutton',
     'sphinx_inline_tabs',
-    'sphinx-markdown-tables',
-    'sphinx-rtd-theme',
-    'sphinxcontrib-applehelp',
-    'sphinxcontrib-devhelp',
-    'sphinxcontrib-htmlhelp',
     'sphinxcontrib-jquery',
-    'sphinxcontrib-jsmath',
-    'sphinxcontrib-qthelp',
-    'sphinxcontrib-serializinghtml',
     'furo',
     'myst-parser',
     'nbsphinx',
@@ -185,6 +177,11 @@ include = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+addopts = "--strict-markers"
+markers = [
+    "gpu: requires a CUDA device with Torch and JAX",
+    "benchmark: performance measurement, not a functional gate",
+]
 
 [tool.ruff]
 src = ["src"]
