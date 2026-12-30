@@ -5,8 +5,6 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 from scipy.spatial import cKDTree
-from torch_geometric.nn.conv.gcn_conv import gcn_norm
-from torch_geometric.utils import add_remaining_self_loops, degree
 
 
 @dataclass(frozen=True)
@@ -623,6 +621,42 @@ def build_graph_for_mode(
     )
 
 
+def _normalize_edges(
+    edge_index: torch.Tensor,
+    edge_weight: torch.Tensor | None,
+    num_nodes: int,
+    dtype: torch.dtype,
+    legacy: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Add one self-loop per node and normalize source-to-target edge weights."""
+    if legacy and edge_weight is not None:
+        raise ValueError("Legacy normalization supports only unweighted edges")
+
+    source, target = edge_index
+    external = source != target
+    nodes = torch.arange(num_nodes, device=edge_index.device)
+    edges = torch.cat((edge_index[:, external], torch.stack((nodes, nodes))), dim=1)
+    if edge_weight is None:
+        weights = torch.ones(edges.size(1), device=edges.device, dtype=dtype)
+    else:
+        # Preserve explicit loop weights; only missing loops receive unit weight.
+        loops = edge_weight.new_ones(num_nodes)
+        loops[source[~external]] = edge_weight[~external]
+        weights = torch.cat((edge_weight[external], loops))
+
+    source, target = edges
+    degree = weights.new_zeros(num_nodes)
+    degree.scatter_add_(0, source if legacy else target, weights)
+    if legacy:
+        # Reproduce the original directed graph's source degrees and rounding.
+        norm = (degree[source] * degree[target]).pow(-0.5)
+        return edges, norm.masked_fill_(norm == float("inf"), 0)
+
+    inv_sqrt = degree.pow_(-0.5)
+    inv_sqrt.masked_fill_(inv_sqrt == float("inf"), 0)
+    return edges, inv_sqrt[source] * weights * inv_sqrt[target]
+
+
 class GCN(torch.nn.Module):
     """Parameter-free K-hop GCN feature propagation."""
 
@@ -637,26 +671,9 @@ class GCN(torch.nn.Module):
         edge_weight: torch.Tensor | None = None,
         legacy_normalization: bool = False,
     ) -> torch.Tensor:
-        if legacy_normalization:
-            if edge_weight is not None:
-                raise ValueError("Legacy normalization supports only unweighted edges")
-            # Exact historical normalization, retained only for G0 impact
-            # reproduction. It uses source-row degree on the defective directed
-            # graph rather than PyG's target-degree convention.
-            edge_index, _ = add_remaining_self_loops(edge_index, num_nodes=x.size(0))
-            row, col = edge_index
-            deg = degree(row, x.size(0), dtype=x.dtype)
-            normalized_weight = (deg[row] * deg[col]).pow(-0.5)
-            normalized_weight[normalized_weight == float("inf")] = 0
-        else:
-            edge_index, normalized_weight = gcn_norm(
-                edge_index,
-                edge_weight,
-                num_nodes=x.size(0),
-                add_self_loops=True,
-                flow="source_to_target",
-                dtype=x.dtype,
-            )
+        edge_index, normalized_weight = _normalize_edges(
+            edge_index, edge_weight, x.size(0), x.dtype, legacy_normalization
+        )
 
         adjacency = torch.sparse_coo_tensor(
             edge_index.flip(0),

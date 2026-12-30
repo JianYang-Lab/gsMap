@@ -7,6 +7,8 @@ Release notes on GitHub are generated from the section that matches each version
 
 ## Unreleased
 
+- Use native PyTorch for spatial graph normalization. This removes the
+  PyTorch Geometric dependency and supports PyTorch 2.16 without TorchScript.
 - Shared CPU spatial LDSC now streams LD tiles across regression batches
   on eligible panels, including runs with more traits than the batch size.
   Each trait keeps its own SNP selection, weights and jackknife blocks.

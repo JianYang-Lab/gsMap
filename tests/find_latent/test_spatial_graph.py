@@ -169,6 +169,33 @@ def test_gcn_normalization_on_two_node_graph():
     torch.testing.assert_close(result, torch.asarray([[2.0], [2.0]]))
 
 
+def test_gcn_weighted_in_degrees_and_existing_loops():
+    # Parallel 0 -> 1 edges, a non-unit loop, a zero loop and an isolated node.
+    edges = torch.tensor([[0, 0, 1, 1, 3], [1, 1, 1, 2, 3]])
+    weights = torch.tensor([1.0, 2.0, 6.0, 3.0, 0.0])
+    # With missing loops filled, target degrees are [1, 9, 4, 0, 1].
+    expected = torch.tensor(
+        [
+            [1, 0, 0, 0, 0],
+            [1, 2 / 3, 0, 0, 0],
+            [0, 1 / 2, 1 / 4, 0, 0],
+            [0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 1],
+        ]
+    )
+    result = GCN(K=2)(torch.eye(5), edges, weights)
+    torch.testing.assert_close(result, torch.cat((expected, expected @ expected), dim=1))
+
+
+def test_gcn_legacy_uses_source_degrees():
+    edges = torch.tensor([[0, 0, 0], [1, 2, 3]])
+    expected = torch.eye(4)
+    expected[0, 0] = 0.25
+    expected[1:, 0] = 0.5
+    result = GCN()(torch.eye(4), edges, legacy_normalization=True)
+    torch.testing.assert_close(result, expected)
+
+
 def test_training_data_scatter_is_invariant_to_interleaved_batches():
     expression = np.asarray([[1, 0], [4, 0], [2, 1], [5, 1], [3, 2], [6, 2]], dtype=np.float32)
     obs_names = np.asarray(["a0", "b0", "a1", "b1", "a2", "b2"])
