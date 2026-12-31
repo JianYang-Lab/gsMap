@@ -68,7 +68,7 @@ Explore gsMap
        :doc:`Go to Customization Guide <advanced_usage>`
      - **Scalability**
 
-       E16.5 examples for CPU/GPU, SSD storage, memory tuning and cluster jobs.
+       Plan time, memory and disk space, choose CPU or GPU, and fix slow runs.
 
        :doc:`Go to Scalability Guide <scalability>`
 

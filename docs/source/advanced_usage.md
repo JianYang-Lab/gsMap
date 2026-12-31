@@ -339,9 +339,8 @@ Height: ../example_data/example-traits/Height.sumstats.gz
 
 ## Scalability and performance
 
-See {doc}`scalability` for E16.5 examples covering CPU/GPU selection, SSD storage,
-shared multi-trait execution, CPU/multi-GPU scaling, memory tuning and report
-display limits.
+See {doc}`scalability` to plan time, memory and disk space, choose CPU or GPU,
+analyze many GWAS in one run and fix slow runs.
 For all available options, consult {doc}`cli_reference` or run:
 
 ```bash

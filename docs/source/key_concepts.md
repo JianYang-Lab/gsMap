@@ -433,6 +433,6 @@ and scientific settings stay the same.
 - {doc}`Output Files Reference <output_files>`: Detailed documentation of all output files and their formats
 - {doc}`2D Tutorial <2d_tutorial/index>`: Step-by-step guide for 2D spatial transcriptomics
 - {doc}`3D Tutorial <3d_tutorial/index>`: Step-by-step guide for 3D spatial transcriptomics
-- {doc}`Performance and scalability <scalability>`: CPU/GPU, SSD and batch-size examples
+- {doc}`Performance and scalability <scalability>`: Expected time and memory, CPU/GPU choice and slow runs
 - {doc}`Customization Guide <advanced_usage>`: Adapt inputs and analysis settings
 - {doc}`CLI Reference <cli_reference>`: Complete command-line reference

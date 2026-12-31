@@ -26,7 +26,7 @@ ______________________________________________________________________
 - __Dual embeddings__ of molecular and spatial features for more accurate gene specificity scores.
 - __GPU acceleration__ of embeddings, gene specificity scores and spatial LDSC, including
     multi-trait and single-node multi-GPU spatial LDSC (see the
-    [scalability benchmarks](https://jianyang-lab.github.io/gsMap/scalability.html)).
+    [scalability guide](https://jianyang-lab.github.io/gsMap/scalability.html)).
 - __Interactive reports__ with trait comparison views (try the
     [E11.5 mouse embryo report](https://yanglab-obs.lab.westlake.edu.cn/public/gsMap/gsMap3D-r1/reports/e11-ordinal/r1/index.html)) and export to
     [SpatialVista](https://github.com/JianYang-Lab/spatial-vista-py) for 3D data.
@@ -45,7 +45,7 @@ ______________________________________________________________________
     Prioritizes putative causal genes by associating gene expression levels with cell–trait relevance.
 
 - __Scalability__\
-    Uses [JAX](https://github.com/jax-ml/jax) JIT compilation, GPU acceleration and disk-backed arrays to scale to spatial datasets with millions of cells ([benchmarks](https://jianyang-lab.github.io/gsMap/scalability.html)).
+    Uses [JAX](https://github.com/jax-ml/jax) JIT compilation, GPU acceleration and disk-backed arrays to scale to spatial datasets with millions of cells ([expected time and memory](https://jianyang-lab.github.io/gsMap/scalability.html)).
 
 ______________________________________________________________________
 

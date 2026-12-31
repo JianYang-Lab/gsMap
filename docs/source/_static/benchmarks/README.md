@@ -1,7 +1,8 @@
 # Spatial LDSC scalability measurements
 
-These files support the Performance and scalability guide. They contain only
-aggregate timing and numerical-validation statistics, not GWAS or cell-level data.
+These measurements were made on specific CPUs and GPUs. For general advice, see
+the Performance and scalability guide. The files contain only aggregate timing
+and numerical-validation statistics, not GWAS or cell-level data.
 
 ## CPU: 100 traits per spatial LDSC call
 
@@ -33,7 +34,7 @@ aggregate timing and numerical-validation statistics, not GWAS or cell-level dat
 - Each current figure contains one throughput axis (cell-traits/s), with
     independently measured IQ-only and four-trait curves. Endpoint labels are
     approximate means. CPU uses only the default batch 400; GPU uses batch 100
-    per device. Extra axes and batch-size comparisons are not shown in the guide.
+    per device. Extra axes and batch-size comparisons are not shown.
 - Every point is measured, including IQ-only. Four-trait cells/s is not reused
     as an estimate of running a single trait. Trait-specific SNP masks are kept:
     1,029,600 SNPs for IQ alone, 1,073,133 union SNPs for four traits, 17,528 genes.

@@ -275,8 +275,25 @@ type, annotations, SNP × gene weight matrix, plot settings and all original
 traits. If gsMap computed
 the embeddings, omit the raw H5AD inputs: the report uses the processed
 files listed in `find_latent_metadata.yaml`, including any converted gene
-symbols. See the {ref}`E16.5 example <finish-enrichment-report>`. This reuses the
-existing spatial LDSC results.
+symbols. This reuses the existing spatial LDSC results.
+```
+
+For the {doc}`E16.5 tutorial <2d_tutorial/mouse_embryo>` project, the command is as
+follows. `--latent-representation-niche emb_niche` keeps the niche UMAP in the report:
+
+```bash
+gsmap quick-mode \
+    --workdir results \
+    --project-name mouse-e16-mosta \
+    --dataset-type spatial2D \
+    --annotation annotation \
+    --spatial-key spatial \
+    --plot-origin lower \
+    --start-step cauchy \
+    --latent-representation-niche emb_niche \
+    --snp-gene-weight-adata-path resources/1000g-hc-grch38-v50-eur/snp_gene_weights.h5ad \
+    --trait-name IQ \
+    --sumstats-file example_data/example-traits/IQ.sumstats.gz
 ```
 
 ### Sample Cauchy CSV

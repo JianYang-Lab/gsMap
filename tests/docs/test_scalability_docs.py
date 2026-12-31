@@ -1,10 +1,10 @@
-"""Validate page ownership and executable E16.5 performance recipes."""
+"""Validate the scalability guide, its commands and the benchmark data behind the figures."""
 
 import csv
+import dataclasses
 import json
 import re
 import shlex
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -12,6 +12,7 @@ from typer import Context
 from typer.main import get_command
 
 from gsMap.cli import app
+from gsMap.config import QuickModeConfig
 from tests.docs.helpers import cli_settings
 from tests.helpers.validate_examples import tutorial_code
 from tests.paths import REPO_ROOT as REPO
@@ -34,19 +35,42 @@ def guide():
     return (SOURCE / "scalability.md").read_text()
 
 
-def test_scalability_flags_and_table_defaults():
+def option_snippets(text):
+    """Option lines a reader adds to a command: tables and ```text blocks."""
+    cells = re.findall(r"\| `(--[^`]+)`", text)
+    return cells + [
+        line
+        for block in re.findall(r"```text\n(.*?)\n```", text, re.DOTALL)
+        for line in block.splitlines()
+        if line.startswith("--")
+    ]
+
+
+def test_scalability_guide_is_short_and_uses_current_flags():
     text = guide()
-    options = {}
-    for command in get_command(app).commands.values():
-        for option in command.get_params(Context(command)):
-            for flag in [*option.opts, *option.secondary_opts]:
-                options.setdefault(flag, []).append(option)
-    for flag in set(re.findall(r"--[a-z][a-z0-9-]+", text)):
-        assert flag in options, flag
-    for flag, default in re.findall(r"\| `(--[a-z0-9-]+)` \| `(\d+)`", text):
-        assert any(option.default == int(default) for option in options[flag]), flag
-    assert "--no-gpu` alone does not disable PyTorch" in text
-    assert "not which cells" in text
+    assert len(text.splitlines()) < 150
+    options = {
+        flag
+        for option in get_command(app)
+        .commands["quick-mode"]
+        .get_params(Context(get_command(app).commands["quick-mode"]))
+        for flag in [*option.opts, *option.secondary_opts]
+    }
+    flags = set(re.findall(r"--[a-z][a-z0-9-]+", text))
+    assert flags <= options
+    fields = {field.name for field in dataclasses.fields(QuickModeConfig)}
+    # "In Python, use the same option names with underscores."
+    assert {f[2:].replace("-", "_") for f in flags - {"--no-gpu"}} <= fields
+    assert "`--no-gpu` alone does not turn off the GPU for embeddings" in text
+    assert "not which cells are analyzed" in text
+    steps = text.split("The steps are, in order:")[1].split("\n## ")[0]
+    assert re.findall(r"`(\w+)`", steps) == [
+        "find_latent",
+        "latent2gene",
+        "spatial_ldsc",
+        "cauchy",
+        "report",
+    ]
 
 
 def test_pages_have_distinct_roles():
@@ -56,35 +80,10 @@ def test_pages_have_distinct_roles():
     assert "```{mermaid}" not in text
     assert key.count("```{mermaid}") == 2
     assert "#### Graph neighbors versus homogeneous neighbors" in key
-    assert "{ref}`Key Concepts <pipeline-overview>`" in text
     assert "{doc}`scalability`" in custom
     assert "{doc}`key_concepts`" in custom
-    assert "CS8" not in text
-    assert "human-gastrulation" not in text
-    assert "mouse-e11" not in text
-    assert "E16.5" in text
-    assert "Spatial2D" in text
-    for heading in (
-        "Choose CPU or GPU",
-        "I/O and fast storage",
-        "Tune memory and throughput",
-        "Cluster users",
-        "Keep large reports responsive",
-    ):
-        assert f"## {heading}" in text
-
-
-def test_complete_neighborhoods_and_safe_cluster_advice():
-    text = guide()
-    assert "complete\nselected neighborhood" in text
-    assert "More workers are not always faster" in text
-    cluster = text.split("## Cluster users")[1].split("## Keep large reports")[0]
-    assert re.findall(r"^(\d)\. ", cluster, re.MULTILINE) == ["1", "2", "3", "4"]
-    assert "CPUs assigned to the job" in cluster
-    assert "Run shared multi-trait LDSC" in cluster
-    assert "Do not launch overlapping jobs" in cluster
-    assert "verify complete coverage with no duplicate cells" in cluster
-    assert "near-linearly" not in text
+    # General advice stays independent of particular CPU and GPU models.
+    assert not re.search(r"EPYC|Xeon|A100|V100|RTX|\bA40\b", text)
 
 
 def test_documented_windows_preserve_complete_neighborhoods():
@@ -314,149 +313,70 @@ def example_workspace(tmp_path, monkeypatch):
     return tmp_path
 
 
-def normalize(value):
-    return value.resolve() if isinstance(value, Path) else value
-
-
-def test_e16_full_cli_python_recipes(example_workspace, monkeypatch):
+@pytest.fixture
+def quick_mode_config(example_workspace, monkeypatch):
+    """Parse a quick-mode command with the real CLI, without running the analysis."""
     from typer.testing import CliRunner
 
-    import gsMap.pipeline
     import gsMap.pipeline.quick_mode
 
-    text = guide()
-    shell = [
+    captured = []
+    monkeypatch.setattr(gsMap.pipeline.quick_mode, "run_quick_mode", captured.append)
+
+    def parse(arguments):
+        result = CliRunner().invoke(app, ["quick-mode", *arguments])
+        assert result.exit_code == 0, result.output
+        return captured.pop()
+
+    return parse
+
+
+def tutorial_arguments():
+    _, code = tutorial_code(REPO, "mouse-e16-mosta", "cli")
+    command = next(
+        line for line in code.replace("\\\n", " ").splitlines() if line.startswith("gsmap ")
+    )
+    return shlex.split(command)[2:]
+
+
+def test_options_can_be_added_to_the_tutorial_command(example_workspace, quick_mode_config):
+    (example_workspace / "ssd").mkdir()
+    snippets = option_snippets(guide())
+    assert len(snippets) == 8
+    for snippet in snippets:
+        flag, value = snippet.replace("/path/to/ssd", str(example_workspace / "ssd")).split()
+        arguments = tutorial_arguments()
+        if flag == "--sumstats-config-file":
+            # As the guide says, the list replaces the single-GWAS options.
+            for single in ("--trait-name", "--sumstats-file"):
+                index = arguments.index(single)
+                del arguments[index : index + 2]
+        config = quick_mode_config([*arguments, flag, value])
+        if flag == "--sumstats-config-file":
+            assert config.trait_name_list == ["IQ", "Height", "MCHC"]
+            assert config.ldsc_share_ld is True
+        else:
+            assert str(getattr(config, flag[2:].replace("-", "_"))) == value
+
+
+def test_refresh_command_reuses_the_tutorial_project(quick_mode_config):
+    text = (SOURCE / "output_files.md").read_text()
+    commands = [
         code
         for code in re.findall(r"```bash\n(.*?)\n```", text, re.DOTALL)
-        if "gsmap quick-mode" in code
+        if code.startswith("gsmap quick-mode")
     ]
-    python = [
-        code
-        for code in re.findall(r"```python\n(.*?)\n```", text, re.DOTALL)
-        if "QuickModeConfig(" in code
-    ]
-    assert len(shell) == len(python) == 3
-    captured = []
-    monkeypatch.setattr(gsMap.pipeline, "run_quick_mode", captured.append)
-    monkeypatch.setattr(gsMap.pipeline.quick_mode, "run_quick_mode", captured.append)
-    seen = []
-    for cli, code in zip(shell, python, strict=True):
-        assert (
-            subprocess.run(["bash", "-n"], input=cli, text=True, capture_output=True).returncode
-            == 0
-        )
-        exec(compile(code, "E16 performance Python recipe", "exec"), {})
-        python_config = captured.pop()
-        line = next(
-            line for line in cli.replace("\\\n", " ").splitlines() if line.startswith("gsmap ")
-        )
-        result = CliRunner().invoke(app, shlex.split(line)[1:])
-        assert result.exit_code == 0, result.output
-        cli_config = captured.pop()
-        _, explicit = cli_settings(cli)[0]
-        for key in explicit:
-            left, right = getattr(python_config, key), getattr(cli_config, key)
-            if isinstance(left, Path) or isinstance(right, Path):
-                assert Path(left).resolve() == Path(right).resolve(), key
-            elif isinstance(left, list):
-                assert [Path(x).resolve() for x in left] == [Path(x).resolve() for x in right], key
-            else:
-                assert left == right, key
-        assert {k: v.resolve() for k, v in python_config.sumstats_config_dict.items()} == {
-            k: v.resolve() for k, v in cli_config.sumstats_config_dict.items()
-        }
-        assert python_config.dataset_type == "spatial2D"
-        assert python_config.annotation == "annotation"
-        assert python_config.project_name == "mouse-e16-mosta"
-        seen.append((python_config, explicit))
-
-    _, tutorial = tutorial_code(REPO, "mouse-e16-mosta", "cli")
-    _, original = cli_settings(tutorial)[0]
-    pre_config, pre = seen[0]
-    for key, value in pre.items():
-        if key != "stop_step":
-            assert original[key] == value, key
-    assert pre_config.stop_step == "latent2gene"
-    assert not {"n_adjacent_slices", "spatial_neighbors", "homogeneous_neighbors"} & pre.keys()
-    assert seen[1][0].start_step == seen[1][0].stop_step == "spatial_ldsc"
-    assert seen[2][0].start_step == "cauchy"
-    assert seen[2][0].downsampling_n_spots_2d == 150000
-    # The report needs the same matrix for Manhattan plots and must use
-    # the processed H5ADs, where mouse symbols have already been converted.
-    assert seen[2][1]["snp_gene_weight_adata_path"] == seen[1][1]["snp_gene_weight_adata_path"]
-    assert not {"h5ad_path", "h5ad_yaml", "h5ad_list_file"} & seen[2][1].keys()
-    for config, _ in seen[1:]:
-        assert config.trait_name_list == ["IQ", "Height", "MCHC"]
-        assert config.ldsc_share_ld is True
-        assert config.ldsc_trait_batch_size == 4
-        assert config.spots_per_chunk_quick_mode is None
-
-
-def test_tuning_snippets_match_cli_options(example_workspace, monkeypatch):
-    """Run the short Python edits and corresponding CLI overrides on a real config."""
-    from typer.testing import CliRunner
-
-    import gsMap.config
-    import gsMap.pipeline.quick_mode
-
-    text = guide()
-    pairs = re.findall(
-        r"````\{tab\} CLI\n```text\n(.*?)\n```\n````\s+"
-        r"````\{tab\} Python\n```python\n(.*?)\n```",
-        text,
-        re.DOTALL,
-    )
-    assert len(pairs) == 6
-    base = [
-        "--h5ad-path",
-        "example_data/mouse-e16-mosta/ST/E16.5_E1S1.MOSTA.h5ad",
-        "--workdir",
-        "results",
-        "--project-name",
-        "mouse-e16-mosta",
-        "--annotation",
-        "annotation",
-        "--trait-name",
-        "IQ",
-        "--sumstats-file",
-        "example_data/example-traits/IQ.sumstats.gz",
-    ]
-    captured = []
-    monkeypatch.setattr(gsMap.pipeline.quick_mode, "run_quick_mode", captured.append)
-    scratch = example_workspace / "fast-ssd/gsmap"
-    scratch.mkdir(parents=True)
-    for flags, code in pairs:
-        flags, code = (
-            flags.replace("/fast-ssd/gsmap", str(scratch)),
-            code.replace("/fast-ssd/gsmap", str(scratch)),
-        )
-        config = gsMap.config.QuickModeConfig(
-            h5ad_path=["example_data/mouse-e16-mosta/ST/E16.5_E1S1.MOSTA.h5ad"],
-            workdir="results",
-            project_name="mouse-e16-mosta",
-            annotation="annotation",
-            trait_name="IQ",
-            sumstats_file="example_data/example-traits/IQ.sumstats.gz",
-        )
-        exec(compile(code, "performance tuning snippet", "exec"), {"config": config})
-        result = CliRunner().invoke(app, ["quick-mode", *base, *shlex.split(flags)])
-        assert result.exit_code == 0, result.output
-        cli_config = captured.pop()
-        command = "gsmap quick-mode " + flags.replace("\n", " ")
-        for key in cli_settings(command)[0][1]:
-            assert normalize(getattr(config, key)) == normalize(getattr(cli_config, key)), key
-
-
-def test_auxiliary_shell_snippets(example_workspace):
-    snippets = [
-        code
-        for code in re.findall(r"```bash\n(.*?)\n```", guide(), re.DOTALL)
-        if "gsmap quick-mode" not in code
-    ]
-    assert len(snippets) == 2
-    for code in snippets:
-        result = subprocess.run(["bash", "-c", code], text=True, capture_output=True)
-        assert result.returncode == 0, result.stderr
+    assert len(commands) == 1
+    _, original = cli_settings(tutorial_code(REPO, "mouse-e16-mosta", "cli")[1])[0]
+    _, refresh = cli_settings(commands[0])[0]
+    assert refresh.pop("start_step") == "cauchy"
+    # Runs that start after latent2gene do not select the niche embedding themselves.
+    assert refresh.pop("latent_representation_niche") == "emb_niche"
+    assert refresh.items() <= original.items()
+    # The report must use the processed H5ADs, whose gene symbols are already converted.
+    assert not {"h5ad_path", "h5ad_yaml", "h5ad_list_file"} & refresh.keys()
+    config = quick_mode_config(shlex.split(commands[0].replace("\\\n", " "))[2:])
+    assert config.start_step == "cauchy"
 
 
 def test_scalability_measurements_and_units():
@@ -464,7 +384,6 @@ def test_scalability_measurements_and_units():
     import numpy as np
 
     assets = SOURCE / "_static/benchmarks"
-    text = guide()
     with (assets / "cpu_batch_scaling.csv").open() as stream:
         cpu = list(csv.DictReader(stream))
     assert len(cpu) == 30
@@ -492,22 +411,12 @@ def test_scalability_measurements_and_units():
                 assert float(row["cell_trait_s"]) == pytest.approx(
                     1000037 * 4 / float(row["seconds"])
                 )
-    # Earlier GPU measurements remain reproducible, but are not mixed into the
-    # replacement IQ-only/four-trait curves.
-    assert "_static/benchmarks/gpu_scaling.png" not in text
-    assert "_static/benchmarks/cpu_batch_scaling.png" not in text
-    assert "1600" not in text
     for image in ("cpu_trait_scaling", "gpu_trait_scaling"):
-        assert f"_static/benchmarks/{image}.png" in text
         assert (assets / f"{image}.png").stat().st_size > 10000
-    assert "Cell-traits/s" in text
-    assert "Both tests use the same\n**1,000,037 HESTA CS20 cells**" in text
-    assert "auto: CPU=400, GPU=100" in text
 
 
 def test_cpu_many_trait_api_measurements():
     filename = "_static/benchmarks/cpu_100_traits.csv"
-    assert filename in guide()
     with (SOURCE / filename).open() as stream:
         rows = list(csv.DictReader(stream))
     assert [int(row["cores"]) for row in rows] == [16, 32, 64, 128]
@@ -525,7 +434,7 @@ def test_cpu_many_trait_api_measurements():
         assert float(row["cell_trait_s"]) == pytest.approx(66_946 * 100 / elapsed, abs=0.01)
 
 
-def test_single_multi_trait_measurements_and_simple_view():
+def test_single_multi_trait_measurements():
     import numpy as np
     from docs.tools.plot_trait_scalability import validate_coverage
 
@@ -533,12 +442,6 @@ def test_single_multi_trait_measurements_and_simple_view():
     with (assets / "trait_scaling_measurements.csv").open() as stream:
         rows = list(csv.DictReader(stream))
     validate_coverage(rows)
-    text = guide()
-    quick_view = text.split("## Spatial LDSC throughput at a glance")[1].split("## Cluster users")[
-        0
-    ]
-    assert not any(line.startswith("|") for line in quick_view.splitlines())
-    assert "default batch 400" in quick_view
     for model in ("CPU", "A100", "V100", "RTX 2080 Ti"):
         cpu = model == "CPU"
         for count in [1, 2, 4, 8, 16, 32] if cpu else [1, 2, 4]:
