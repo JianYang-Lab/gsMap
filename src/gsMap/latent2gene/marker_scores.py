@@ -50,6 +50,7 @@ from .memmap_io import (
     ParallelMarkerScoreWriter,
     set_memmap_advice,
 )
+from .neighbor_store import NeighborStore
 from .rank_layout import load_rank_rows
 from .row_ordering_jax import optimize_row_order_jax, optimize_spatial_row_order
 from .window_cache import (
@@ -180,22 +181,6 @@ def _aligned_empty(shape: tuple[int, ...], dtype) -> np.ndarray:
     storage = np.empty(size + 63, dtype=np.uint8)
     offset = -storage.ctypes.data % 64
     return storage[offset : offset + size].view(dtype).reshape(shape)
-
-
-def assign_rows_without_overflow(stored: np.ndarray, rows, values: np.ndarray) -> np.ndarray:
-    """Assign ``values`` to ``stored[rows]``, widening the integer dtype if they do not fit.
-
-    Cell types choose their own (possibly narrow) index dtype; assigning wider indices
-    into a narrower shared array would wrap silently.
-    """
-    if (
-        values.size
-        and np.issubdtype(stored.dtype, np.integer)
-        and int(values.max()) > np.iinfo(stored.dtype).max
-    ):
-        stored = stored.astype(np.result_type(stored.dtype, values.dtype))
-    stored[rows] = values
-    return stored
 
 
 def _masked_row_medians(values: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -1620,8 +1605,8 @@ class MarkerScoreCalculator:
     ) -> tuple[OrderedRows, OrderedRows, np.ndarray] | None:
         """Return rank indices, cell weights and source rows in processing order.
 
-        The neighbor matrices stay in ``adata`` only; the returned views read them
-        in processing order.
+        Only this cell type's matrices are in memory. The returned views read them
+        in processing order; the saved copy is in ``neighbor_store``.
         """
         # Get cells of this type, excluding NaN values
         if annotation_key is None:
@@ -1682,7 +1667,7 @@ class MarkerScoreCalculator:
                     )
                 missing_count += int(missing.sum())
 
-        counts = self._save_homogeneous_data_to_adata(
+        counts = self._save_homogeneous_data(
             adata=adata,
             neighbor_indices=neighbor_indices,
             cell_sims=cell_sims,
@@ -1690,8 +1675,7 @@ class MarkerScoreCalculator:
             cell_indices_sorted=cell_indices,
             has_real_niche_embedding=self.config.latent_representation_niche is not None,
         )
-        # From here on the matrices are read from adata, the only copy.
-        del neighbor_indices, cell_sims, niche_sims
+        del niche_sims  # scoring does not use it
         few_neighbors = np.count_nonzero(counts <= 5)
         if few_neighbors:
             logger.warning(
@@ -1703,12 +1687,12 @@ class MarkerScoreCalculator:
                 f"Reading {missing_count} zero-weight missing-neighbor slots as focal rank rows"
             )
 
-        def in_order(rows, row_map=None):
+        def in_order(order, row_map=None):
             return (
                 OrderedRows(
-                    adata.obsm["gsMap_homo_indices"], rows, missing_as_self=True, row_map=row_map
+                    neighbor_indices, order, self_rows=cell_indices[order], row_map=row_map
                 ),
-                OrderedRows(adata.obsm["gsMap_homo_cell_sims"], rows),
+                OrderedRows(cell_sims, order),
             )
 
         # Spatial locality gives better rank-row reuse than the sequential
@@ -1727,19 +1711,19 @@ class MarkerScoreCalculator:
             )
         else:
             logger.info("Optimizing non-spatial row order for cache efficiency...")
-            neighbor_indices, cell_sims = in_order(cell_indices)
+            central = self.config.homogeneous_neighbors
             row_order = optimize_row_order_jax(
-                neighbor_indices=neighbor_indices[:][:, : self.config.homogeneous_neighbors],
+                neighbor_indices=in_order(np.arange(n_cells))[0][:][:, :central],
                 cell_indices=cell_indices,
-                neighbor_weights=cell_sims[:][:, : self.config.homogeneous_neighbors],
+                neighbor_weights=cell_sims[:, :central],
             )
 
         # Only the rank reader needs physical addresses. Saved neighbors and
         # marker-row metadata always refer to the original observations.
-        rows = cell_indices[row_order]
-        return *in_order(rows, getattr(self, "_rank_rows", None)), rows
+        row_order = np.asarray(row_order)
+        return *in_order(row_order, getattr(self, "_rank_rows", None)), cell_indices[row_order]
 
-    def _save_homogeneous_data_to_adata(
+    def _save_homogeneous_data(
         self,
         adata: ad.AnnData,
         neighbor_indices: np.ndarray,
@@ -1748,24 +1732,13 @@ class MarkerScoreCalculator:
         cell_indices_sorted: np.ndarray,
         has_real_niche_embedding: bool,
     ) -> np.ndarray:
-        """Write neighbors to the supplied observation rows and return their valid counts."""
-        matrices = {
-            "gsMap_homo_indices": (neighbor_indices, -1),
-            "gsMap_homo_cell_sims": (cell_sims, 0),
-        }
+        """Store one cell type's neighbors and statistics; return the valid neighbor counts."""
+        store = self.neighbor_store
+        store.append("gsMap_homo_indices", cell_indices_sorted, neighbor_indices, missing=-1)
+        store.append("gsMap_homo_cell_sims", cell_indices_sorted, cell_sims, missing=0)
         # Only store niche_sims if niche embedding was provided (not dummy)
         if has_real_niche_embedding and niche_sims is not None:
-            matrices["gsMap_homo_niche_sims"] = (niche_sims, 0)
-        for key, (values, missing) in matrices.items():
-            stored = adata.obsm.get(key)
-            if len(cell_indices_sorted) == adata.n_obs:
-                # The cells are in observation order, so the result needs no copy.
-                stored = values
-            else:
-                if stored is None or stored.shape[1] != values.shape[1]:
-                    stored = np.full((adata.n_obs, values.shape[1]), missing, dtype=values.dtype)
-                stored = assign_rows_without_overflow(stored, cell_indices_sorted, values)
-            adata.obsm[key] = stored
+            store.append("gsMap_homo_niche_sims", cell_indices_sorted, niche_sims, missing=0)
 
         # Niche values are selected by the *cell* weights, not their own sign.
         counts, cells, niches = _neighbor_statistics(
@@ -1869,6 +1842,7 @@ class MarkerScoreCalculator:
         output_memmap = None
         self.marker_row_writer = None
         self.writer = None
+        self.neighbor_store = None
         completed = False
         try:
             # Load all input data
@@ -1910,6 +1884,7 @@ class MarkerScoreCalculator:
             source_arrays = list(adata.obsm)
             for key in source_arrays:
                 del adata.obsm[key]
+            self.neighbor_store = NeighborStore(Path(adata_path).parent, adata.n_obs)
             self._initialize_pipeline(
                 rank_memmap,
                 output_memmap,
@@ -1951,6 +1926,7 @@ class MarkerScoreCalculator:
                 with h5py.File(adata_path, "r") as source, h5py.File(temporary, "a") as target:
                     for key in source_arrays:
                         source.copy(f"obsm/{key}", target["obsm"], name=key)
+                    self.neighbor_store.write(target["obsm"])
             row_layout = self.marker_row_writer.finalize()
             output_memmap.publish(
                 metadata_updates={
@@ -1987,6 +1963,8 @@ class MarkerScoreCalculator:
                         cleanup()
                     except Exception as cleanup_error:  # noqa: BLE001
                         logger.error(f"Failed to clean up {label}: {cleanup_error}")
+            if self.neighbor_store is not None:
+                self.neighbor_store.close()
             if rank_memmap is not None:
                 try:
                     rank_memmap.close()

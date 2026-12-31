@@ -144,13 +144,14 @@ def test_ordered_rows_plan_and_map_like_a_reordered_copy(monkeypatch, block_entr
     stored = np.sort(rng.integers(-1, 60, size=(60, 5), dtype=np.int32), axis=0)
     rows = rng.permutation(60)[:41]
     row_map = rng.permutation(60)
+    focal = rng.permutation(60)[:41]
     copy = stored[rows]
-    copy = np.where(copy < 0, rows[:, None], copy)
+    copy = np.where(copy < 0, focal[:, None], copy)
 
-    lazy = OrderedRows(stored, rows, missing_as_self=True)
+    lazy = OrderedRows(stored, rows, self_rows=focal)
     np.testing.assert_array_equal(lazy[3:9], copy[3:9])
     np.testing.assert_array_equal(
-        OrderedRows(stored, rows, missing_as_self=True, row_map=row_map)[:], row_map[copy]
+        OrderedRows(stored, rows, self_rows=focal, row_map=row_map)[:], row_map[copy]
     )
     assert stored.min() == -1
 

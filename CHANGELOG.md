@@ -13,10 +13,11 @@ Release notes on GitHub are generated from the section that matches each version
   holding dense copies. Peak memory for the E16.5 E1S1 section falls from
   16.2 to 2.8 GiB and the step takes about half the time on CPU. Results are
   identical when PyTorch runs deterministically.
-- `latent-to-gene` reads expression in blocks, keeps one copy of the neighbor
-  matrices and plans rank windows without a dense cell index. CPU marker
-  scoring of matched 3D sections avoids a slow compiled path and is several
-  times faster. Ranks and marker scores are unchanged.
+- `latent-to-gene` reads expression in blocks, keeps the neighbor matrices of
+  one annotation group in memory and plans rank windows without a dense cell
+  index. For an E11.5 embryo with 6.6 million cells its peak memory falls from
+  38 to 16 GiB. CPU marker scoring of matched 3D sections avoids a slow
+  compiled path. Ranks and marker scores are unchanged.
 - Shared spatial LDSC reads GWAS files in blocks and keeps one copy of the
   reference annotations for all traits. This now also applies when the
   SNP-gene matrix has more SNPs than the LD weights, which halves GWAS

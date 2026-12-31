@@ -21,7 +21,7 @@ _BLOCK_ENTRIES = 1 << 22
 class OrderedRows:
     """Read ``matrix[rows]`` block by block instead of storing a reordered copy.
 
-    ``missing_as_self`` replaces the -1 of an absent neighbor by the focal row,
+    ``self_rows`` replaces the -1 of an absent neighbor by the focal observation,
     and ``row_map`` then translates every entry, for example to a rank-file row.
     """
 
@@ -30,21 +30,21 @@ class OrderedRows:
         matrix: np.ndarray,
         rows: np.ndarray,
         *,
-        missing_as_self: bool = False,
+        self_rows: np.ndarray | None = None,
         row_map: np.ndarray | None = None,
     ) -> None:
         self.matrix = matrix
         self.rows = rows
-        self.missing_as_self = missing_as_self
+        self.self_rows = self_rows
         self.row_map = row_map
         self.shape = (len(rows), matrix.shape[1])
         self.dtype = matrix.dtype
 
     def __getitem__(self, block: slice) -> np.ndarray:
-        rows = self.rows[block]
-        values = self.matrix[rows]
-        if self.missing_as_self:
-            np.copyto(values, rows[:, None], where=values < 0, casting="same_kind")
+        values = self.matrix[self.rows[block]]
+        if self.self_rows is not None:
+            focal = self.self_rows[block][:, None]
+            np.copyto(values, focal, where=values < 0, casting="same_kind")
         return values if self.row_map is None else self.row_map[values]
 
 

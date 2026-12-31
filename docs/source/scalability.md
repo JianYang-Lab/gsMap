@@ -220,13 +220,31 @@ a margin. They exclude about 0.4 GiB for Python and its libraries. Rank and
 marker files are read through the operating system's file cache, which it can
 release when other data need the space.
 
-| Step                 | Memory grows with                                                           | Measured peak on 8 CPU cores                                                                            |
-| -------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `find-latent`        | Expression of the largest section                                           | 2.8 GiB for 121,767 cells × 28,204 genes                                                                |
-| `latent-to-gene`     | Expression of the largest section; all cells × selected neighbors × 8 bytes | 1.2 GiB for 40,000 cells × 12,000 genes; 2.1 GiB for 480,000 cells × 357 neighbors in a 400-gene test    |
-| `spatial-ldsc`       | About 50 MB per trait, plus up to 0.3 GiB per concurrent GWAS reader        | 3.0 GiB for 16 traits and 7.3 GiB for 127 traits, with 8 readers                                        |
-| `cauchy-combination` | Traits × cells × 8 bytes                                                    | 0.9 GiB for 40 traits × one million cells                                                               |
-| Report               | Traits × cells × 8 bytes                                                    | 1.5 GiB for 40 traits × one million cells                                                               |
+| Step                 | Memory grows with                                                                          | Measured peak on 8 CPU cores                                     |
+| -------------------- | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
+| `find-latent`        | Expression of the largest section                                                          | 2.8 GiB for 121,767 cells × 28,204 genes                         |
+| `latent-to-gene`     | Expression of the largest section; largest annotation group × selected neighbors × 8 bytes | 1.2 GiB for 40,000 cells × 12,000 genes                          |
+| `spatial-ldsc`       | About 50 MB per trait, plus up to 0.3 GiB per concurrent GWAS reader                       | 3.0 GiB for 16 traits and 7.3 GiB for 127 traits, with 8 readers |
+| `cauchy-combination` | Traits × cells × 8 bytes                                                                   | 0.9 GiB for 40 traits × one million cells                        |
+| Report               | Traits × cells × 8 bytes                                                                   | 1.5 GiB for 40 traits × one million cells                        |
+
+Data held for every cell come on top and dominate for an atlas. These totals,
+including Python, are from a quick-mode analysis of the 84-section E11.5 embryo in
+{doc}`3d_tutorial/mouse_e11` on 7 CPU cores, with 6.6 million cells, 15,201 genes,
+357 selected neighbors per cell, three traits and `--n-cell-training 20000`:
+
+| Step                 | Peak memory |
+| -------------------- | ----------- |
+| `find-latent`        | 2.4 GiB     |
+| `latent-to-gene`     | 16.3 GiB    |
+| `spatial-ldsc`       | 12.3 GiB    |
+| `cauchy-combination` | 11.5 GiB    |
+| Report               | 12.6 GiB    |
+
+`latent-to-gene` keeps the selected neighbors of one annotation group in memory
+at a time. The others wait in a temporary file in the project directory, which
+needs free space for all cells × selected neighbors × 8 bytes: 18 GiB here.
+Without an annotation, all cells form one group and stay in memory together.
 
 ### How the automatic batch size is displayed
 

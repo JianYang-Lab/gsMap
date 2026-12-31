@@ -1,21 +1,9 @@
-"""Latent-to-gene edge cases: neighbor index dtypes, embedding norms and writer back-pressure."""
+"""Latent-to-gene edge cases: embedding norms and writer back-pressure."""
 
 import numpy as np
 
-from gsMap.latent2gene.marker_scores import assign_rows_without_overflow, normalize_float16_rows
+from gsMap.latent2gene.marker_scores import normalize_float16_rows
 from gsMap.latent2gene.memmap_io import MemMapDense
-
-
-def test_wide_neighbor_indices_widen_the_shared_array_instead_of_wrapping():
-    stored = np.full((6, 2), -1, dtype=np.int16)
-    stored = assign_rows_without_overflow(stored, [0, 1], np.array([[1, 2], [3, 4]], np.int16))
-    assert stored.dtype == np.int16  # values that fit keep the original dtype
-
-    wide = np.array([[40_000, 70_000]], dtype=np.int32)
-    stored = assign_rows_without_overflow(stored, [5], wide)
-    assert stored.dtype == np.int32
-    np.testing.assert_array_equal(stored[5], [40_000, 70_000])
-    np.testing.assert_array_equal(stored[:2], [[1, 2], [3, 4]])
 
 
 def test_float16_embedding_norms_that_overflow_are_normalized_in_float32():
