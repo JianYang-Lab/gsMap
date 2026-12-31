@@ -8,7 +8,6 @@ import pandas as pd
 import pytest
 import scipy.sparse as sp
 import torch
-from anndata.tests.helpers import assert_equal
 from torch.utils.data import DataLoader, SubsetRandomSampler, TensorDataset
 
 from gsMap.find_latent.find_latent_representation import (
@@ -35,6 +34,25 @@ def _expression(n_cells, n_genes, seed=0, density=0.2):
     matrix = sp.random(n_cells, n_genes, density, "csr", np.float32, rng)
     matrix.data[:] = rng.integers(1, 30, matrix.nnz)
     return matrix
+
+
+def _assert_same_anndata(observed, expected):
+    pd.testing.assert_frame_equal(observed.obs, expected.obs, check_exact=True)
+    pd.testing.assert_frame_equal(observed.var, expected.var, check_exact=True)
+    assert set(observed.layers) == set(expected.layers)
+    pairs = [(observed.X, expected.X)]
+    pairs += [(observed.layers[key], expected.layers[key]) for key in expected.layers]
+    for left, right in pairs:
+        for part in ("indptr", "indices", "data"):
+            np.testing.assert_array_equal(getattr(left, part), getattr(right, part))
+        assert left.dtype == right.dtype
+    assert set(observed.obsm) == set(expected.obsm)
+    for key, values in expected.obsm.items():
+        np.testing.assert_array_equal(observed.obsm[key], values)
+        assert observed.obsm[key].dtype == values.dtype
+    assert set(observed.uns) == set(expected.uns)
+    for key, value in expected.uns.items():
+        np.testing.assert_equal(observed.uns[key], value)
 
 
 @pytest.mark.parametrize("depth", [1, 3])
@@ -208,4 +226,4 @@ def test_streamed_section_output_equals_in_memory_output(tmp_path, layer):
     assert observed.shape == (59, 418)
     for matrix in (expected.X, *expected.layers.values()):
         matrix.sort_indices()
-    assert_equal(observed, expected, exact=True)
+    _assert_same_anndata(observed, expected)
