@@ -10,7 +10,6 @@ This module orchestrates the complete workflow:
 """
 
 import logging
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,7 +28,8 @@ from rich.progress import (
 )
 
 from gsMap.config.ldscore_config import LDScoreConfig
-from gsMap.logging_config import stage_logging
+from gsMap.utils.atomic_io import atomic_output
+from gsMap.utils.logging_config import is_interactive_output, stage_logging
 
 from .batch_construction import construct_batches, resolve_ld_window
 from .compute import (
@@ -88,7 +88,6 @@ class ChromosomeResult:
     weights: scipy.sparse.csr_matrix | np.ndarray
     feature_names: list[str]
     mapping_df: pd.DataFrame | None = None
-    ld_scores: np.ndarray | None = None
 
 
 class LDScorePipeline:
@@ -100,72 +99,55 @@ class LDScorePipeline:
         self.config = config
         self.hm3_dir = Path(config.hm3_snp_dir)
 
-        logger.info("=" * 80)
-        logger.info("LD Score Pipeline Configuration (NumPy/Scipy)")
-        logger.info("=" * 80)
-        logger.info(f"PLINK template: {config.bfile_root}")
-        logger.info(f"HM3 directory: {config.hm3_snp_dir}")
-        logger.info(f"Batch size (HM3): {config.batch_size_hm3}")
-        logger.info(f"LD window: {config.ld_wind} {config.ld_unit}")
-        logger.info(f"Broad-reference SNP-only filter: {config.snps_only}")
-        logger.info(f"Broad-reference MAC filter: MAC > {config.mac_min}")
-        logger.info(f"Optional broad-reference MAF filter: {config.maf_min}")
-        logger.info(
-            "Exclude MHC from HM3 regression/weight targets: %s (chr6:%d-%d)",
-            config.exclude_mhc_from_regression,
-            config.mhc_start_bp,
-            config.mhc_end_bp,
-        )
-        logger.info(f"Chromosomes: {config.chromosomes}")
-        logger.info(f"Output Directory: {config.output_dir}")
-        logger.info(f"Output Filename: {config.output_filename}")
-        logger.info("=" * 80)
-
     def run(self):
-        """
-        Main entry point. Dispatches to specific pipeline mode based on configuration.
-        """
+        """Compute and publish the requested chromosome weights."""
         with stage_logging(self.config, "ldscore_weight_matrix") as session:
             session.record_config(self.config, stage="ldscore_weight_matrix")
             if self.config.annot_file:
                 logger.info(f"Mode: Annotation File ({self.config.annot_file})")
-                self._run_with_annotation()
+                mapping_data = None
             elif self.config.mapping_file:
                 logger.info(f"Mode: SNP-Feature Mapping ({self.config.mapping_type})")
-                self._run_with_mapping()
+                mapping_data = self._load_mapping_data()
             else:
                 raise ValueError(
                     "Invalid Configuration: Neither 'annot_file' nor 'mapping_file' specified."
                 )
+            self._run_chromosomes(mapping_data)
 
-    def _run_with_mapping(self):
-        """Run the pipeline using SNP-Feature mapping (BED/Dictionary)."""
-        # 1. Load Mapping Data
-        mapping_data = self._load_mapping_data()
-
+    def _run_chromosomes(self, mapping_data: pd.DataFrame | dict[str, str] | None):
+        config = self.config
+        logger.info(
+            "LD scores: %d chromosome(s), window ±%s %s, HM3 batch size %d, w_ld=%s",
+            len(config.chromosomes),
+            config.ld_wind,
+            config.ld_unit,
+            config.batch_size_hm3,
+            config.calculate_w_ld,
+        )
+        logger.info(
+            "Reference filters: SNP-only=%s, MAC > %s, MAF threshold=%s",
+            config.snps_only,
+            config.mac_min,
+            config.maf_min,
+        )
+        if config.exclude_mhc_from_regression and MHC_CHROMOSOME in config.chromosomes:
+            logger.info(
+                "Exclude chr6:%d-%d from regression only; keep these variants in reference LD",
+                config.mhc_start_bp,
+                config.mhc_end_bp,
+            )
         results = {}
         for chrom in self.config.chromosomes:
-            result = self._process_chromosome_from_mapping(chrom, mapping_data=mapping_data)
+            result = self._process_chromosome(chrom, mapping_data)
             if result is not None:
                 results[str(chrom)] = result
 
         if not results:
-            logger.warning("No results generated. Skipping save.")
-            return
-
-        self._save_aggregated_results(results, self.config.output_dir, self.config.output_filename)
-
-    def _run_with_annotation(self):
-        """Run the pipeline using external annotation matrices."""
-        results = {}
-        for chrom in self.config.chromosomes:
-            result = self._process_chromosome_from_annotation(chrom)
-            if result:
-                results[str(chrom)] = result
-
-        if not results:
-            logger.warning("No results generated.")
-            return
+            raise ValueError(
+                "No HM3 regression SNPs matched the PLINK panel after filtering. "
+                "Check the SNP identifiers, chromosomes and reference filters."
+            )
 
         self._save_aggregated_results(results, self.config.output_dir, self.config.output_filename)
 
@@ -206,7 +188,13 @@ class LDScorePipeline:
                 ) from e
 
         elif self.config.mapping_type == "dict":
-            df_map = pd.read_csv(self.config.mapping_file, sep=None, engine="python")
+            df_map = pd.read_csv(
+                self.config.mapping_file,
+                sep=None,
+                engine="python",
+                dtype=str,
+                keep_default_na=False,
+            )
 
             if "SNP" in df_map.columns and "Feature" in df_map.columns:
                 return dict(zip(df_map["SNP"], df_map["Feature"], strict=False))
@@ -233,11 +221,22 @@ class LDScorePipeline:
         for path in possible_paths:
             if path.exists():
                 try:
-                    snps = pd.read_csv(path, header=None, names=["SNP"])["SNP"].tolist()
-                    logger.info(f"Loaded {len(snps)} HM3 SNPs from {path}")
-                    return snps
-                except Exception:  # noqa: BLE001
-                    continue
+                    snps = (
+                        pd.read_csv(
+                            path,
+                            sep=r"\s+",
+                            header=None,
+                            usecols=[0],
+                            dtype=str,
+                            keep_default_na=False,
+                        )
+                        .iloc[:, 0]
+                        .tolist()
+                    )
+                except pd.errors.EmptyDataError as exc:
+                    raise ValueError(f"Empty HM3 SNP file: {path}") from exc
+                logger.info("Loaded %d HM3 SNPs from %s", len(snps), path)
+                return snps
 
         tried = "\n".join(f"  - {p}" for p in possible_paths)
         raise FileNotFoundError(
@@ -247,42 +246,31 @@ class LDScorePipeline:
             f"(e.g., hm.{chromosome}.snp)."
         )
 
-    def _load_plink_reader(self, chromosome: int) -> PlinkBEDReader | None:
+    def _load_plink_reader(self, chromosome: int) -> PlinkBEDReader:
         """Helper to initialize the PLINK reader for a chromosome."""
         bfile_prefix = self.config.bfile_root.format(chr=chromosome)
-        logger.info(f"Loading PLINK data from: {bfile_prefix}")
-
         try:
-            reader = PlinkBEDReader(
+            return PlinkBEDReader(
                 bfile_prefix,
                 snps_only=self.config.snps_only,
                 mac_min=self.config.mac_min,
                 maf_min=self.config.maf_min,
                 preload=True,
             )
-            return reader
         except FileNotFoundError as e:
             raise FileNotFoundError(
                 f"PLINK files not found for requested chromosome {chromosome}: {e}"
             ) from e
 
-    def _process_chromosome_from_mapping(
+    def _process_chromosome(
         self,
         chromosome: int,
-        mapping_data: pd.DataFrame | dict[str, str],
+        mapping_data: pd.DataFrame | dict[str, str] | None,
     ) -> ChromosomeResult | None:
-        """Process a single chromosome using mapping rules (BED/Dict)."""
-        logger.info("=" * 80)
-        logger.info(f"Processing Chromosome {chromosome}")
-        logger.info("=" * 80)
-
+        """Use the same reference QC and regression targets for all mapping modes."""
+        logger.info("Processing chromosome %s", chromosome)
         target_hm3_snps = self._load_hm3_snps(chromosome)
-        if not target_hm3_snps:
-            return None
-
         reader = self._load_plink_reader(chromosome)
-        if not reader:
-            return None
 
         if self.config.exclude_mhc_from_regression:
             target_hm3_snps, n_removed, n_reference_mhc = exclude_mhc_regression_snps(
@@ -300,8 +288,10 @@ class LDScorePipeline:
                     n_removed,
                 )
 
+        if mapping_data is None:
+            return self._process_chromosome_from_annotation(chromosome, reader, target_hm3_snps)
+
         logger.info(f"Creating SNP-feature mapping for chromosome {chromosome}...")
-        # create_snp_feature_map now returns (matrix, names, df)
         mapping_matrix, feature_names, mapping_df = create_snp_feature_map(
             bim_df=reader.bim,
             mapping_type=self.config.mapping_type,
@@ -337,41 +327,10 @@ class LDScorePipeline:
     def _process_chromosome_from_annotation(
         self,
         chromosome: int,
+        reader: PlinkBEDReader,
+        target_hm3_snps: list[str],
     ) -> ChromosomeResult | None:
-        """Process a single chromosome using external annotation files."""
-        logger.info("=" * 80)
-        logger.info(f"Processing Chromosome {chromosome} (Annotation Mode)")
-        logger.info("=" * 80)
-
-        target_hm3_snps = self._load_hm3_snps(chromosome)
-        if not target_hm3_snps:
-            return None
-
-        reader = self._load_plink_reader(chromosome)
-        if not reader:
-            return None
-
-        if self.config.exclude_mhc_from_regression:
-            target_hm3_snps, n_removed, n_reference_mhc = exclude_mhc_regression_snps(
-                hm3_snps=target_hm3_snps,
-                bim_df=reader.bim,
-                chromosome=chromosome,
-                mhc_start_bp=self.config.mhc_start_bp,
-                mhc_end_bp=self.config.mhc_end_bp,
-            )
-            if chromosome == MHC_CHROMOSOME:
-                logger.info(
-                    "MHC handling: retained %d broad-reference MHC variants; "
-                    "excluded %d matched HM3 MHC regression targets",
-                    n_reference_mhc,
-                    n_removed,
-                )
-
-        # Load Annotation File
-        try:
-            annot_file = self.config.annot_file.format(chr=chromosome)
-        except KeyError:
-            annot_file = self.config.annot_file.format(chromosome=chromosome)
+        annot_file = self.config.annot_file.format(chr=chromosome, chromosome=chromosome)
 
         if not Path(annot_file).exists():
             raise FileNotFoundError(
@@ -380,7 +339,9 @@ class LDScorePipeline:
 
         logger.info(f"Loading annotation from: {annot_file}")
         try:
-            df_annot = pd.read_csv(annot_file, sep=r"\s+")
+            df_annot = pd.read_csv(
+                annot_file, sep=r"\s+", dtype={"SNP": str}, keep_default_na=False
+            )
         except Exception as e:
             raise ValueError(
                 f"Failed to read annotation file for chromosome {chromosome}: {annot_file}: {e}"
@@ -391,37 +352,29 @@ class LDScorePipeline:
             df_annot = df_annot.set_index("SNP")
             df_annot = df_annot.reindex(reader.bim["SNP"], fill_value=0)
         else:
-            logger.warning(
-                "Annotation file missing 'SNP' column. Thin annotation format detected, assuming strict alignment."
-            )
-
-            if len(df_annot) == reader.m_original:
-                # Filter df_annot according to filtered SNPs using snp_ids_original
-                logger.info(
-                    f"Filtering annotation from {len(df_annot)} to {reader.m} SNPs based on MAF/QC filters"
-                )
-                df_annot.index = reader.snp_ids_original
-                df_annot = df_annot.reindex(reader.bim["SNP"], fill_value=0)
-            else:
+            if len(df_annot) != reader.m_original:
                 raise ValueError(
                     f"Annotation rows for chromosome {chromosome} cannot be aligned: without a "
                     f"'SNP' column (thin format), the {len(df_annot)} annotation rows must match "
                     f"the {reader.m_original} SNPs in the PLINK panel."
                 )
+            # Thin annotations follow the original BIM order, not necessarily unique IDs.
+            df_annot = df_annot.iloc[reader.original_indices]
 
-        # Drop non-feature columns
-        feature_df = df_annot.drop(
-            columns=[c for c in ["CHR", "BP", "CM"] if c in df_annot.columns]
-        )
+        feature_df = df_annot.drop(columns=["CHR", "BP", "CM"], errors="ignore")
         feature_names = feature_df.columns.tolist()
-
-        # QC
-        for feature in feature_names:
-            if np.count_nonzero(feature_df[feature].values) / len(feature_df) < 0.0001:
-                logger.warning(f"Feature '{feature}' has < 0.01% non-zero entries.")
-
-        logger.info("Converting annotation to sparse matrix...")
-        annot_matrix = scipy.sparse.csr_matrix(feature_df.values, dtype=np.float32)
+        if not feature_names:
+            raise ValueError(f"No feature columns in annotation file: {annot_file}")
+        annot_matrix = scipy.sparse.csr_matrix(feature_df.to_numpy(dtype=np.float32, copy=False))
+        if not np.isfinite(annot_matrix.data).all():
+            raise ValueError(f"Non-finite values in annotation file: {annot_file}")
+        rare = feature_df.columns[annot_matrix.getnnz(axis=0) < 0.0001 * len(feature_df)]
+        if len(rare):
+            logger.warning(
+                "%d features have < 0.01%% non-zero entries (e.g. %s)",
+                len(rare),
+                ", ".join(rare[:5]),
+            )
 
         return self._compute_chromosome_weights(
             chromosome=chromosome,
@@ -446,7 +399,7 @@ class LDScorePipeline:
         """
         Core logic: Batches -> Load Genotypes -> Slice Mapping -> Compute Weights.
         """
-        logger.info("Constructing batches...")
+        logger.debug("Constructing batches...")
         batch_infos = construct_batches(
             bim_df=reader.bim,
             hm3_snp_names=target_hm3_snps,
@@ -483,7 +436,7 @@ class LDScorePipeline:
                     f"No regression SNPs are available for chromosome {chromosome} w_ld"
                 )
             logger.info(
-                "Fused w_ld: %d broad-reference columns belong to the HM3 no-MHC universe",
+                "Fused w_ld: %d HM3 regression SNPs",
                 n_weight_snps,
             )
 
@@ -494,6 +447,7 @@ class LDScorePipeline:
             TaskProgressColumn(),
             TimeElapsedColumn(),
             TimeRemainingColumn(),
+            disable=not is_interactive_output(),
         ) as progress:
             task = progress.add_task(f"[cyan]Chr {chromosome}", total=total_snps)
 
@@ -584,18 +538,15 @@ class LDScorePipeline:
         )
         w_ld_base.mkdir(parents=True, exist_ok=True)
         out_file = w_ld_base / f"weights.{chromosome}.l2.ldscore.gz"
-        temp_file = w_ld_base / f".weights.{chromosome}.l2.ldscore.tmp.gz"
-        df_w_ld.to_csv(temp_file, sep="\t", index=False, compression="gzip")
-        temp_file.replace(out_file)
+        with atomic_output(out_file) as temp_file:
+            df_w_ld.to_csv(temp_file, sep="\t", index=False, compression="gzip")
         logger.info("Saved fused w_ld to: %s", out_file)
 
     def _save_aggregated_results(
         self, results: dict[str, ChromosomeResult], output_dir: str, output_filename: str
     ):
         """Helper to concatenate and save results."""
-        logger.info("\n" + "=" * 80)
-        logger.info("Processing Complete. Concatenating and Saving...")
-        logger.info("=" * 80)
+        logger.info("Combining weights from %d chromosome(s)", len(results))
 
         all_snp_names = []
         all_snp_chr = []  # numeric CHR from BIM
@@ -603,10 +554,8 @@ class LDScorePipeline:
         matrices = []
 
         # Check consistency
-        first_res = next(iter(results.values()))
-        feature_names = first_res.feature_names
-
         sorted_chroms = sorted(results.keys(), key=lambda x: int(x) if x.isdigit() else x)
+        feature_names = results[sorted_chroms[0]].feature_names
 
         for chrom in sorted_chroms:
             res = results[chrom]
@@ -644,20 +593,19 @@ class LDScorePipeline:
         out_file = out_path / f"{output_filename}.h5ad"
 
         # Publish atomically: an interrupted write never leaves a truncated matrix.
-        temporary = out_file.with_name(f".{out_file.name}.{os.getpid()}.partial")
-        try:
-            adata.write(temporary)
-            os.replace(temporary, out_file)
-        finally:
-            temporary.unlink(missing_ok=True)
+        with atomic_output(out_file) as temporary:
+            adata.write_h5ad(temporary)
         logger.info(f"Successfully saved AnnData to {out_file}")
 
         # Save Combined Mapping CSV if available
         all_mapping_dfs = [
-            res.mapping_df for res in results.values() if res.mapping_df is not None
+            results[chrom].mapping_df
+            for chrom in sorted_chroms
+            if results[chrom].mapping_df is not None
         ]
         if all_mapping_dfs:
             combined_mapping_df = pd.concat(all_mapping_dfs, ignore_index=True)
             mapping_out_file = out_path / f"{output_filename}.csv"
-            combined_mapping_df.to_csv(mapping_out_file, index=False)
+            with atomic_output(mapping_out_file) as temporary:
+                combined_mapping_df.to_csv(temporary, index=False)
             logger.info(f"Successfully saved combined SNP-Feature mapping to {mapping_out_file}")

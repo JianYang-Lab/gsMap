@@ -7,13 +7,113 @@ from types import SimpleNamespace
 
 import pytest
 
-from gsMap.logging_config import (
+from gsMap.utils.logging_config import (
     _reset_logging_for_tests,
     is_interactive_output,
     logged_stage,
     rebuild_log_index,
     stage_logging,
 )
+
+
+def test_beta_imports_share_the_same_session_and_sampler():
+    from gsMap import logging_config, resource_usage
+    from gsMap.config import track_resource_usage
+    from gsMap.utils.resource_usage import ResourceMonitor
+
+    assert logging_config.stage_logging is stage_logging
+    assert resource_usage.ResourceMonitor is ResourceMonitor
+    assert resource_usage.track_resource_usage is track_resource_usage
+
+
+def test_manifest_write_failure_releases_logging_state(tmp_path, monkeypatch):
+    from gsMap.utils import logging_config as logs
+
+    logger = logging.getLogger("gsMap")
+    state = logger.level, logger.propagate, logger.handlers[:], warnings.showwarning
+    write = logs._atomic_json
+
+    def fail_on_final_write(path, payload):
+        if payload.get("status") == "complete" and "stages" in payload:
+            raise OSError("disk full")
+        write(path, payload)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(logs, "_atomic_json", fail_on_final_write)
+        with pytest.raises(OSError, match="disk full"), stage_logging(tmp_path, "report"):
+            pass
+    assert state == (logger.level, logger.propagate, logger.handlers, warnings.showwarning)
+    with stage_logging(tmp_path, "report") as next_run:
+        assert next_run.project_dir == tmp_path
+    assert _manifest(next_run.run_dir)["status"] == "complete"
+
+
+def test_batch_banner_and_duplicate_config(tmp_path, capsys, monkeypatch):
+    from gsMap.config.decorators import show_banner
+
+    with stage_logging(tmp_path, "quick_mode") as session:
+        show_banner("quick_mode", "beta")
+        config = SimpleNamespace(
+            workdir=tmp_path, password="private", extra={"api-key": "private"}
+        )
+        session.record_config(config)
+        with monkeypatch.context() as patch:
+            writes = []
+            patch.setattr(session, "_write_manifest", lambda: writes.append(True))
+            session.record_config(config)
+            assert not writes
+            config.workdir = tmp_path / "new"
+            session.record_config(config)
+            assert len(writes) == 1
+    out = capsys.readouterr().out
+    assert "gsMap beta | quick-mode" in out
+    assert "Started at:" not in out
+    assert "private" not in session.manifest_path.read_text()
+
+
+def test_rebuild_skips_corrupt_runs_and_missing_files(tmp_path):
+    assert rebuild_log_index(tmp_path) == {}
+    run = tmp_path / "logs/run"
+    run.mkdir(parents=True)
+    (run / "run_manifest.json").write_text("{")
+    assert rebuild_log_index(tmp_path) == {}
+    stages = [{"stage": "report", "log_file": "relative.log"}, {"log_file": "gone.log"}]
+    (run / "run_manifest.json").write_text(json.dumps({"stages": stages}))
+    (run / "relative.log").touch()
+    index = rebuild_log_index(tmp_path)
+    assert list(index) == ["report"]
+    assert Path(index["report"]).resolve() == run / "relative.log"
+
+
+def test_unsupported_symlinks_keep_log_and_manifest(tmp_path, monkeypatch, capsys):
+    def unsupported(*args, **kwargs):
+        raise OSError("links unavailable")
+
+    monkeypatch.setattr(Path, "symlink_to", unsupported)
+    with stage_logging(tmp_path, "report") as session:
+        logging.getLogger("gsMap").info("kept")
+    assert _manifest(session.run_dir)["status"] == "complete"
+    assert "kept" in (session.run_dir / "05_report.log").read_text()
+    assert "links unavailable" in capsys.readouterr().err
+
+
+def test_rich_console_keeps_tracebacks_in_files(tmp_path, monkeypatch):
+    import io
+
+    stream = io.StringIO()
+    monkeypatch.setattr(stream, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stderr", stream)
+    with pytest.raises(RuntimeError, match="test error"), stage_logging(tmp_path, "report"):
+        raise RuntimeError("test error")
+    assert "test error" in stream.getvalue()
+    assert "Traceback" not in stream.getvalue()
+    assert "Traceback" in (tmp_path / "logs/latest/05_report.log").read_text()
+
+
+def test_external_logger_with_similar_name_is_not_filtered(tmp_path):
+    with stage_logging(tmp_path, "report") as session:
+        logging.getLogger("gsMapPlugin").warning("plugin warning")
+    assert "plugin warning" in (session.run_dir / "05_report.log").read_text()
 
 
 @pytest.fixture(autouse=True)
@@ -155,7 +255,10 @@ def test_trait_failure_has_traceback_and_marks_partial_run(tmp_path, capsys):
     trait_text = trait_log.read_text()
     assert "synthetic trait failure" in trait_text
     assert "Traceback (most recent call last)" in trait_text
-    assert "Traceback (most recent call last)" not in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "Traceback (most recent call last)" not in err
+    assert "trait=SCZ_test failed" in err
+    assert str(trait_log) in err
 
     manifest = _manifest(run_dir)
     assert manifest["status"] == "partial_failure"
@@ -164,7 +267,7 @@ def test_trait_failure_has_traceback_and_marks_partial_run(tmp_path, capsys):
     assert statuses[("spatial_ldsc", "SCZ_test")] == "failed"
 
 
-def test_trait_completion_is_unambiguous_in_parent_and_trait_logs(tmp_path):
+def test_trait_completion_is_unambiguous_in_parent_and_trait_logs(tmp_path, capsys):
     logger = logging.getLogger("gsMap.tests.logging")
 
     with stage_logging(tmp_path, "spatial_ldsc") as session:
@@ -180,6 +283,13 @@ def test_trait_completion_is_unambiguous_in_parent_and_trait_logs(tmp_path):
     assert "Stage spatial_ldsc trait=SCZ_test started | run_id=" in trait_text
     assert "Stage resource summary | stage=spatial_ldsc trait=SCZ_test" in parent_text
     assert "Stage spatial_ldsc completed in" in parent_text
+    console = capsys.readouterr().out
+    assert "SCZ_test" not in console
+    assert "RssAnon" not in console
+    summaries = [line for line in console.splitlines() if "peak RSS:" in line]
+    assert len(summaries) == 1
+    assert "Stage spatial_ldsc completed in" in summaries[0]
+    assert "CPU:" in summaries[0]
     latest_trait = tmp_path / "logs" / "latest" / "03_spatial_ldsc" / "SCZ_test.log"
     assert latest_trait.resolve() == run_dir / "03_spatial_ldsc" / "SCZ_test.log"
 

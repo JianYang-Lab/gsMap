@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import anndata as ad
 import numpy as np
 import pandas as pd
+import pytest
 from scipy import sparse
 
 from gsMap.config.latent2gene_config import DatasetType
@@ -158,6 +159,7 @@ def test_overview_tile_store_generates_both_foldable_plot_directions(tmp_path):
 def test_report_completion_detects_changed_visualization_limits(tmp_path):
     config = SimpleNamespace(
         web_report_dir=tmp_path,
+        plot_origin="upper",
         trait_name_list=["IQ"],
         downsampling_n_spots_umap=50_000,
         downsampling_n_spots_2d=100_000,
@@ -175,17 +177,62 @@ def test_report_completion_detects_changed_visualization_limits(tmp_path):
                 "trait_payload_version": 2,
                 "spatial_layout": "sections",
                 "spatial_geometry": report_geometry(config),
+                "plot_origin": "upper",
             }
         )
     )
 
     assert _report_visualization_config_matches(config)
 
+    config.plot_origin = "lower"
+    assert not _report_visualization_config_matches(config)
+    config.plot_origin = "upper"
     config.downsampling_n_spots_2d = 50_000
     assert not _report_visualization_config_matches(config)
     config.downsampling_n_spots_2d = 100_000
     config.top_corr_genes = 50
     assert not _report_visualization_config_matches(config)
+
+
+def test_diagnostics_reuse_shared_gene_only_when_origin_matches(tmp_path, monkeypatch):
+    from gsMap.report import report_data
+
+    pcc = tmp_path / "pcc.csv"
+    pcc.write_text("gene,PCC\n001,0.8\n")
+    config = SimpleNamespace(
+        web_report_dir=tmp_path / "web",
+        report_data_dir=tmp_path / "data",
+        generate_multi_sample_plots=False,
+        plot_origin="upper",
+        sample_h5ad_dict={"sample": tmp_path / "sample.h5ad"},
+        top_corr_genes=1,
+        sumstats_config_dict={"IQ": None, "Height": None},
+        get_gene_diagnostic_info_save_path=lambda _: pcc,
+    )
+    manager = report_data.ReportDataManager(config)
+    manager.sample_names = ["sample"]
+    manager.ldsc_results = pd.DataFrame({"IQ": [1.0], "Height": [2.0]}, index=["spot"])
+    manager.coords = pd.DataFrame({"sx": [0.0], "sy": [1.0]}, index=["spot"])
+    manager.metadata = pd.DataFrame({"spot": ["spot"], "sample_name": ["sample"]})
+    (config.web_report_dir / "report_meta.json").write_text('{"plot_origin":"upper"}')
+    plots = config.web_report_dir / "gene_diagnostic_plots"
+    plots.mkdir()
+    for suffix in ("exp", "gss"):
+        (plots / f"gene_IQ_001_sample_{suffix}.png").write_text(suffix)
+
+    class RebuildRequested(Exception):
+        pass
+
+    def load(*args, **kwargs):
+        raise RebuildRequested
+
+    monkeypatch.setattr(report_data, "_load_gss_for_report_plots", load)
+    manager.render_static_plots()
+    for suffix in ("exp", "gss"):
+        assert (plots / f"gene_Height_001_sample_{suffix}.png").read_text() == suffix
+    config.plot_origin = "lower"
+    with pytest.raises(RebuildRequested):
+        manager.render_static_plots()
 
 
 def test_report_metadata_exposes_curated_configuration_without_chromosome_maps(tmp_path):
@@ -254,7 +301,8 @@ def test_manhattan_payload_carries_its_own_chromosome_ticks(tmp_path):
         {
             "BP_cum": [10.0, 20.0, 40.0, 60.0],
             "logp": [1.0, 2.0, 3.0, 4.0],
-            "GENE": ["A", "B", "C", "D"],
+            "GENE": ["NA", "002", "", "None"],
+            "SNP": ["001", "002", "003", "NA"],
             "CHR": [1, 1, 2, 2],
         }
     ).to_csv(csv_path, index=False)
@@ -265,6 +313,8 @@ def test_manhattan_payload_carries_its_own_chromosome_ticks(tmp_path):
         (tmp_path / "manhattan_trait.js").read_text().splitlines()[1].split("=", 1)[1].rstrip(";")
     )
     assert payload["chrom_ticks"] == {"1": 15.0, "2": 50.0}
+    assert payload["gene"] == ["NA", "002", "", ""]
+    assert payload["snp"] == ["001", "002", "003", "NA"]
 
 
 def test_report_completion_requires_lazy_cauchy_index_and_manifest(tmp_path):
@@ -279,11 +329,12 @@ def test_report_completion_requires_lazy_cauchy_index_and_manifest(tmp_path):
         js_data_dir / "sample_index.js",
         js_data_dir / "report_meta.js",
         js_data_dir / "cauchy_results.js",
+        js_data_dir / "annotation_schemas.js",
         report_data_dir / "spot_metadata.csv",
         report_data_dir / "gene_list.csv",
         report_data_dir / "cauchy_results.csv",
     ):
-        path.touch()
+        path.write_text("fixture")
 
     config = SimpleNamespace(
         dataset_type=DatasetType.SCRNA_SEQ,
@@ -301,13 +352,39 @@ def test_report_completion_requires_lazy_cauchy_index_and_manifest(tmp_path):
     assert js_data_dir / "association_overview_manifest.json" in missing_web
     assert js_data_dir / "cauchy_results.js" not in missing_web
 
-    (js_data_dir / "cauchy_index.js").touch()
-    (js_data_dir / "cauchy_manifest.json").touch()
-    (js_data_dir / "association_overview_index.js").touch()
-    (js_data_dir / "association_overview_manifest.json").touch()
+    cauchy = js_data_dir / "cauchy_manifest.json"
+    overview = js_data_dir / "association_overview_manifest.json"
+    (js_data_dir / "cauchy_index.js").write_text("index")
+    shard = js_data_dir / "shard.js"
+    shard.write_text("results")
+    cauchy.write_text(json.dumps({"outputs": ["cauchy_index.js", shard.name]}))
+    index = js_data_dir / "association_overview_index.js"
+    index.write_text("index")
+    stat = index.stat()
+    overview.write_text(
+        json.dumps(
+            {
+                "index": {},
+                "outputs": {index.name: {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns}},
+            }
+        )
+    )
     missing_data, missing_web = get_report_missing_files(config)
     assert missing_data == []
     assert missing_web == []
+
+    shard.rename(js_data_dir / "moved_shard.js")
+    assert get_report_missing_files(config)[1] == [cauchy]
+    shard.write_bytes(b"")
+    index.write_text("changed index")
+    _, missing_web = get_report_missing_files(config)
+    assert cauchy in missing_web
+    assert overview in missing_web
+    cauchy.write_text("[]")
+    overview.write_text('{"index": {}, "outputs": []}')
+    _, missing_web = get_report_missing_files(config)
+    assert cauchy in missing_web
+    assert overview in missing_web
 
 
 def test_cauchy_export_is_file_scheme_compatible_and_sharded(tmp_path):
@@ -362,6 +439,9 @@ def test_cauchy_export_is_file_scheme_compatible_and_sharded(tmp_path):
     heatmap_entry = index["heatmap"]["sample"]["cell type"]
     assert heatmap_entry["aggregation"] == "median_across_samples"
     assert heatmap_entry["n_rows"] == 4
+    manifest = js_data_dir / "cauchy_manifest.json"
+    manifest.write_text("null")
+    assert not _cauchy_payloads_current(data_dir / "cauchy_results.csv", js_data_dir)
 
 
 def test_annotation_schema_export_is_small_canonical_palette(tmp_path):
@@ -635,6 +715,58 @@ def test_load_gwas_data_can_select_columns_and_calculate_p(tmp_path):
     assert 0 < result.loc[1, "P"] < 0.1
 
 
+@pytest.mark.parametrize("suffix", [".sumstats", ".sumstats.gz"])
+def test_manhattan_highlights_keep_gene_ids_through_csv_and_h5ad(tmp_path, suffix):
+    from gsMap.report.report_data import ReportDataManager
+
+    weights = tmp_path / "weights.h5ad"
+    ad.AnnData(
+        X=sparse.csr_matrix([[2.0, 0.0, 4.0], [0.0, 3.0, 0.0]]),
+        obs=pd.DataFrame({"CHR": [1, 1], "BP": [10, 20]}, index=["001", "002"]),
+        var=pd.DataFrame(index=["001", "NA", "Unmapped"]),
+    ).write_h5ad(weights)
+    source = tmp_path / f"trait{suffix}"
+    pd.DataFrame(
+        {
+            "SNP": ["001", "002"],
+            "A1": ["A", "C"],
+            "A2": ["G", "T"],
+            "Z": [3, 4],
+            "N": [100, 100],
+        }
+    ).to_csv(source, sep="\t" if suffix.endswith(".gz") else " ", index=False)
+    pcc = tmp_path / "pcc.csv"
+    pcc.write_text("gene,PCC\n001,0.9\nNA,0.1\n")
+    manager = ReportDataManager(
+        SimpleNamespace(
+            report_data_dir=tmp_path / "data",
+            web_report_dir=tmp_path / "web",
+            sample_h5ad_dict={},
+            snp_gene_weight_adata_path=weights,
+            sumstats_config_dict={"trait": source},
+            top_corr_genes=1,
+            get_gene_diagnostic_info_save_path=lambda trait: pcc,
+        )
+    )
+    manager.traits = ["trait"]
+    (manager.report_data_dir / "gene_list.csv").write_text("gene\n001\nNA\nUnmapped\n")
+    manager.prepare_manhattan_data()
+    js = (manager.js_data_dir / "manhattan_trait.js").read_text()
+    payload = json.loads(js.splitlines()[1].split("=", 1)[1].rstrip(";"))
+    assert payload["gene"] == ["001", "NA"]
+    assert payload["snp"] == ["001", "002"]
+    assert payload["is_top"] == [1, 0]
+
+    # A forced rebuild with a missing GWAS must not claim success by
+    # exporting the previous run's CSV again.
+    manager.force_re_run = True
+    manager.report_config.sumstats_config_dict["trait"] = tmp_path / "missing.gz"
+    with pytest.raises(RuntimeError, match="Failed to prepare Manhattan") as failure:
+        manager.prepare_manhattan_data()
+    assert isinstance(failure.value.__cause__, FileNotFoundError)
+    assert (manager.js_data_dir / "manhattan_trait.js").read_text() == js
+
+
 def test_prepare_manhattan_preserves_schema_and_weight_order(tmp_path):
     source = tmp_path / "trait.sumstats.gz"
     pd.DataFrame(
@@ -754,3 +886,9 @@ def test_text_output_and_per_sample_cache_are_content_and_dependency_aware(tmp_p
     replacement.write_text("spot,sample_name\nb,sample 1\n")
     os.replace(replacement, metadata)
     assert not _per_sample_spatial_outputs_current(data_dir, js_dir, meta)
+
+    manifest["signature"] = _sample_spatial_export_signature(data_dir, meta)
+    for outputs in ([], [sample_index.name, None], [sample_index.name, "../outside.js"]):
+        manifest["outputs"] = outputs
+        (js_dir / "sample_spatial_manifest.json").write_text(json.dumps(manifest))
+        assert not _per_sample_spatial_outputs_current(data_dir, js_dir, meta)

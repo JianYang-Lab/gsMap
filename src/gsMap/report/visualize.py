@@ -617,10 +617,13 @@ class VisualizeRunner:
         if not np.isfinite(color_maximum) or color_maximum <= 0:
             color_maximum = 1.0
 
-        custom_cmap = mcolors.LinearSegmentedColormap.from_list(
-            "gsmap_trait_overview", self.custom_colors_list
-        ).reversed()
-        custom_cmap.set_bad("white", alpha=0)
+        custom_cmap = (
+            mcolors.LinearSegmentedColormap.from_list(
+                "gsmap_trait_overview", self.custom_colors_list
+            )
+            .reversed()
+            .with_extremes(bad=(1, 1, 1, 0))
+        )
         normalizer = mcolors.Normalize(vmin=0, vmax=color_maximum, clip=True)
         figure, axes = plt.subplots(
             n_rows,

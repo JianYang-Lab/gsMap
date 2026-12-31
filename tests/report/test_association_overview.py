@@ -99,6 +99,13 @@ def test_overview_uses_all_rows_exact_counts_and_scope_specific_cauchy(tmp_path)
     export_association_overview(metadata, data, js, ["IQ", "flat"], ["celltype"])
     assert payload(js, entries["all"]) == all_data
 
+    manifest = js / "association_overview_manifest.json"
+    contents = json.loads(manifest.read_text())
+    contents["outputs"] = []
+    manifest.write_text(json.dumps(contents))
+    export_association_overview(metadata, data, js, ["IQ", "flat"], ["celltype"])
+    assert "association_overview_index.js" in json.loads(manifest.read_text())["outputs"]
+
 
 @pytest.mark.parametrize("values", [[-1.0], [np.inf]])
 def test_overview_rejects_invalid_scores(tmp_path, values):

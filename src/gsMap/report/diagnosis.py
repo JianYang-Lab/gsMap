@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.compute as pc
+import pyarrow.csv as arrow_csv
 from scipy.stats import norm
 
 logger = logging.getLogger(__name__)
@@ -29,20 +30,23 @@ def load_gwas_data(sumstats_file, *, usecols=None, calculate_p: bool = True, snp
     parser = "pyarrow"
     input_rows = None
     try:
-        options = {"dtype_backend": "pyarrow"} if snp_filter is not None else {}
-        gwas_data = pd.read_csv(
-            source,
-            compression="gzip",
-            sep="\t",
-            usecols=usecols,
-            engine="pyarrow",
-            **options,
+        # Specify the type before parsing: casting inferred integers back to
+        # strings cannot recover leading zeros in a numeric-only SNP column.
+        table = arrow_csv.read_csv(
+            str(source),
+            parse_options=arrow_csv.ParseOptions(delimiter="\t"),
+            convert_options=arrow_csv.ConvertOptions(
+                column_types={"SNP": pa.string()},
+                include_columns=usecols,
+                strings_can_be_null=True,
+            ),
         )
-        input_rows = len(gwas_data)
+        if not {"SNP", "Z"}.issubset(table.column_names):
+            raise ValueError("Not a tab-separated GWAS file")
+        input_rows = len(table)
         if snp_filter is not None:
             # Delay Python string/object creation until irrelevant GWAS rows
             # have been removed. Keep all columns and the input row order.
-            table = pa.Table.from_pandas(gwas_data, preserve_index=False)
             nullable_integers = [
                 name
                 for name in table.column_names
@@ -55,21 +59,20 @@ def load_gwas_data(sumstats_file, *, usecols=None, calculate_p: bool = True, snp
             ]
             # A nearly reference-sized GWAS gains little from an extra filter.
             # This gate affects cost only: Manhattan still joins to its weights.
-            if "SNP" in table.column_names:
-                if len(snp_filter) == 0:
-                    table = table.slice(0, 0)
-                elif len(table) > 2 * len(snp_filter):
-                    mask = pc.is_in(table["SNP"], value_set=pa.array(snp_filter))
-                    table = table.filter(mask)
-            gwas_data = table.replace_schema_metadata(None).to_pandas()
+            if len(snp_filter) == 0:
+                table = table.slice(0, 0)
+            elif len(table) > 2 * len(snp_filter):
+                mask = pc.is_in(table["SNP"], value_set=pa.array(snp_filter))
+                table = table.filter(mask)
+            gwas_data = table.to_pandas()
             # Match the full-table numpy conversion even when all nulls were
             # outside the retained rows (important for CSV dtype/format parity).
             for name in nullable_integers:
                 gwas_data[name] = gwas_data[name].astype(np.float64)
             for name in nullable_booleans:
                 gwas_data[name] = gwas_data[name].astype(object)
-        if not {"SNP", "Z"}.issubset(gwas_data.columns):
-            raise ValueError("Not a gzip-compressed tab-separated GWAS file")
+        else:
+            gwas_data = table.to_pandas()
     except (ImportError, ValueError, OSError, pa.ArrowException):
         # Accept what spatial LDSC accepts: plain, gzip or bz2 files with any
         # whitespace separator.
@@ -80,6 +83,7 @@ def load_gwas_data(sumstats_file, *, usecols=None, calculate_p: bool = True, snp
             compression="infer",
             sep=r"\s+",
             na_values=".",
+            dtype={"SNP": str},
             usecols=usecols,
         )
         input_rows = len(gwas_data)

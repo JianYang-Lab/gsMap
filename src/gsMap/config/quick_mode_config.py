@@ -2,7 +2,6 @@
 Configuration for Quick Mode pipeline.
 """
 
-import json
 import logging
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -20,6 +19,7 @@ from gsMap.config.spatial import (
     validate_spatial_config,
 )
 from gsMap.config.utils import process_h5ad_inputs
+from gsMap.report.cache import current_file, outputs_current, read_manifest
 
 from .cauchy_config import CauchyCombinationConfig
 
@@ -189,7 +189,7 @@ def check_report_done(config: QuickModeConfig, verbose: bool = False) -> bool:
     missing_files = missing_data_files + missing_web_files
 
     if missing_files and verbose:
-        logger.info(f"Report incomplete. Missing {len(missing_files)} files:")
+        logger.info("Report incomplete: %d missing, invalid or stale files:", len(missing_files))
         for f in missing_files[:10]:  # Show first 10
             logger.info(f"  - {f}")
         if len(missing_files) > 10:
@@ -201,15 +201,10 @@ def check_report_done(config: QuickModeConfig, verbose: bool = False) -> bool:
 def _report_visualization_config_matches(config: QuickModeConfig, verbose: bool = False) -> bool:
     """Return whether cached report payloads use the requested display limits."""
     report_meta_path = config.web_report_dir / "report_meta.json"
-    if not report_meta_path.is_file():
-        return False
-
-    try:
-        with report_meta_path.open() as handle:
-            report_meta = json.load(handle)
-    except (OSError, ValueError) as error:
+    report_meta = read_manifest(report_meta_path)
+    if not report_meta:
         if verbose:
-            logger.info(f"Report metadata could not be read: {error}")
+            logger.info("Missing or invalid report metadata: %s", report_meta_path)
         return False
 
     expected = {
@@ -222,6 +217,9 @@ def _report_visualization_config_matches(config: QuickModeConfig, verbose: bool 
         "trait_labels": trait_labels(config, config.trait_name_list),
         "trait_payload_version": 2,
     }
+    for key in ("plot_origin", "generate_multi_sample_plots", "legend_marker_size"):
+        if hasattr(config, key):
+            expected[key] = getattr(config, key)
     if should_export_spatialvista(config):
         expected.update(
             export_spatialvista=True,
@@ -239,7 +237,7 @@ def _report_visualization_config_matches(config: QuickModeConfig, verbose: bool 
 
 def get_report_missing_files(config: QuickModeConfig) -> tuple[list[Path], list[Path]]:
     """
-    Get lists of missing report files, categorized by type.
+    List missing, empty or stale report files, categorized by type.
 
     Returns:
         Tuple of (missing_data_files, missing_web_files)
@@ -261,13 +259,22 @@ def get_report_missing_files(config: QuickModeConfig) -> tuple[list[Path], list[
         js_data_dir / "report_meta.js",
         js_data_dir / "cauchy_index.js",
         js_data_dir / "association_overview_index.js",
-        js_data_dir / "association_overview_manifest.json",
-        js_data_dir / "cauchy_manifest.json",
+        js_data_dir / "annotation_schemas.js",
     ]
 
     for f in core_web_files:
-        if not f.exists():
+        if not current_file(f):
             missing_web_files.append(f)
+
+    # The index alone cannot tell us whether all lazy trait shards survived.
+    for prefix in ("cauchy", "association_overview"):
+        path = js_data_dir / f"{prefix}_manifest.json"
+        manifest = read_manifest(path)
+        signed = prefix == "association_overview"
+        if (signed and not isinstance(manifest.get("index"), dict)) or not outputs_current(
+            js_data_dir, manifest.get("outputs"), f"{prefix}_index.js", signed=signed
+        ):
+            missing_web_files.append(path)
 
     # === Data Files ===
     report_data_dir = config.report_data_dir
@@ -284,7 +291,7 @@ def get_report_missing_files(config: QuickModeConfig) -> tuple[list[Path], list[
             )
 
     for f in core_data_files:
-        if not f.exists():
+        if not current_file(f):
             missing_data_files.append(f)
 
     # Per-trait files
@@ -295,17 +302,17 @@ def get_report_missing_files(config: QuickModeConfig) -> tuple[list[Path], list[
         trait_gss_csv = report_data_dir / "gss_stats" / f"gene_trait_correlation_{trait}.csv"
         trait_manhattan_csv = report_data_dir / "manhattan_data" / f"{trait}_manhattan.csv"
 
-        if not trait_gss_csv.exists():
+        if not current_file(trait_gss_csv):
             missing_data_files.append(trait_gss_csv)
-        if not trait_manhattan_csv.exists():
+        if not current_file(trait_manhattan_csv):
             missing_data_files.append(trait_manhattan_csv)
 
         trait_gss_js = js_data_dir / "gss_stats" / f"gene_trait_correlation_{trait}.js"
         trait_manhattan_js = js_data_dir / f"manhattan_{trait}.js"
 
-        if not trait_gss_js.exists():
+        if not current_file(trait_gss_js, source=trait_gss_csv):
             missing_web_files.append(trait_gss_js)
-        if not trait_manhattan_js.exists():
+        if not current_file(trait_manhattan_js, source=trait_manhattan_csv):
             missing_web_files.append(trait_manhattan_js)
 
     # Per-sample spatial JS files (Spatial only)
@@ -314,26 +321,27 @@ def get_report_missing_files(config: QuickModeConfig) -> tuple[list[Path], list[
     ):
         sample_payload_dir = js_data_dir / "spatial_2d"
         sample_manifest = js_data_dir / "sample_spatial_manifest.json"
-        if not sample_manifest.exists():
+        sample_outputs = read_manifest(sample_manifest).get("outputs")
+        if not isinstance(sample_outputs, list) or "sample_index.js" not in sample_outputs:
             missing_web_files.append(sample_manifest)
         sample_h5ad_dict = config.sample_h5ad_dict
         if sample_h5ad_dict:
             for sample_name in sample_h5ad_dict.keys():
                 safe_name = "".join(c if c.isalnum() else "_" for c in sample_name)
                 sample_base = sample_payload_dir / f"sample_{safe_name}_base.js"
-                if not sample_base.exists():
+                if not current_file(sample_base):
                     missing_web_files.append(sample_base)
                 for trait in traits:
                     safe_trait = trait_file_token(trait)
                     trait_payload = (
                         sample_payload_dir / f"sample_{safe_name}_trait_{safe_trait}.js"
                     )
-                    if not trait_payload.exists():
+                    if not current_file(trait_payload):
                         missing_web_files.append(trait_payload)
 
         # Gene diagnostic plots directory (Spatial only)
         gene_plot_dir = web_report_dir / "gene_diagnostic_plots"
-        if not gene_plot_dir.exists():
+        if not gene_plot_dir.is_dir():
             missing_web_files.append(gene_plot_dir)
 
     # 3D specific files (Spatial 3D only)
@@ -342,45 +350,51 @@ def get_report_missing_files(config: QuickModeConfig) -> tuple[list[Path], list[
         three_d_payload_dir = js_data_dir / "spatial_3d"
         for data_file in (
             report_data_dir / "spatial_3d_coordinate_info.json",
-            three_d_data_dir / "spatial_3d_manifest.json",
             three_d_data_dir / "spatial_3d_display_spots.parquet",
         ):
-            if not data_file.exists():
+            if not current_file(data_file):
                 missing_data_files.append(data_file)
+
+        manifest_path = three_d_data_dir / "spatial_3d_manifest.json"
+        manifest = read_manifest(manifest_path)
+        if not isinstance(manifest.get("viewer_info"), dict) or not isinstance(
+            manifest.get("outputs"), list
+        ):
+            missing_data_files.append(manifest_path)
 
         for web_file in (
             three_d_payload_dir / "spatial_3d_base.js",
             three_d_payload_dir / "spatial_3d_index.js",
         ):
-            if not web_file.exists():
+            if not current_file(web_file):
                 missing_web_files.append(web_file)
 
         for trait in traits:
             safe_trait = trait_file_token(trait)
             trait_payload = three_d_payload_dir / f"trait_{safe_trait}.js"
-            if not trait_payload.exists():
+            if not current_file(trait_payload):
                 missing_web_files.append(trait_payload)
 
         for anno in annotation_list:
             safe_anno = "".join(c if c.isalnum() else "_" for c in anno)
             anno_payload = three_d_payload_dir / f"annotation_{safe_anno}.js"
-            if not anno_payload.exists():
+            if not current_file(anno_payload):
                 missing_web_files.append(anno_payload)
 
     # Multi-sample plots (Spatial only, and if enabled)
-    if dataset_type != DatasetType.SCRNA_SEQ and config.generate_multi_sample_plots:
+    if spatial_layout(config) == "sections" and config.generate_multi_sample_plots:
         spatial_plot_dir = web_report_dir / "spatial_plots"
 
         for trait in traits:
             safe_trait = trait_file_token(trait)
             plot_path = spatial_plot_dir / "by_trait" / f"ldsc_{safe_trait}.png"
-            if not plot_path.exists():
+            if not current_file(plot_path):
                 missing_web_files.append(plot_path)
 
         for sample_name in config.sample_h5ad_dict or {}:
             safe_sample = "".join(c if c.isalnum() else "_" for c in sample_name)
             plot_path = spatial_plot_dir / "by_sample" / f"sample_{safe_sample}.png"
-            if not plot_path.exists():
+            if not current_file(plot_path):
                 missing_web_files.append(plot_path)
 
     # UMAP data (optional)
@@ -388,9 +402,9 @@ def get_report_missing_files(config: QuickModeConfig) -> tuple[list[Path], list[
     if concat_adata_path and concat_adata_path.exists():
         umap_file = report_data_dir / "umap_data.csv"
         umap_js = js_data_dir / "umap_data.js"
-        if not umap_file.exists():
+        if not current_file(umap_file):
             missing_data_files.append(umap_file)
-        if not umap_js.exists():
+        if not current_file(umap_js):
             missing_web_files.append(umap_js)
 
     return missing_data_files, missing_web_files

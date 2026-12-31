@@ -1,3 +1,6 @@
+import anndata as ad
+import numpy as np
+import pandas as pd
 import pytest
 
 from gsMap.cli import app
@@ -41,6 +44,19 @@ def test_ldscore_weight_matrix_gencode(
     )
     assert result.exit_code == 0, f"ldscore-weight-matrix failed:\n{result.output}"
 
-    # Verify output h5ad exists
-    h5ad_files = list(output_dir.glob("*.h5ad"))
-    assert len(h5ad_files) > 0, f"No output h5ad files found in {output_dir}"
+    # The supplied chr22 panel is a QC-passing subset of the full HM3 list.
+    bim = pd.read_csv(f"{ld_ref_panel_prefix}.22.bim", sep=r"\s+", header=None, dtype={1: str})
+    weights = ad.read_h5ad(output_dir / "test_weights.h5ad")
+    assert weights.obs_names.tolist() == bim[1].tolist()
+    np.testing.assert_array_equal(weights.obs["BP"], bim[3])
+    assert weights.obs["CHR"].astype(str).eq("22").all()
+    assert weights.obs_names.is_unique
+    assert weights.var_names.is_unique
+    assert weights.var_names[-1] == "Unmapped"
+    assert weights.X.nnz > 0
+    assert np.isfinite(weights.X.data).all()
+
+    mapping = pd.read_csv(output_dir / "test_weights.csv", keep_default_na=False)
+    assert not mapping.empty
+    assert mapping["Feature"].isin(weights.var_names).all()
+    assert mapping["SNP"].isin(weights.obs_names).all()

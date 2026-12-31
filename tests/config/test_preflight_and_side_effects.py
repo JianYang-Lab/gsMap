@@ -65,7 +65,7 @@ def test_finished_steps_are_not_checked_again(tmp_path):
 
 
 def test_a_logging_session_restores_the_logger_it_found(tmp_path):
-    from gsMap.logging_config import stage_logging
+    from gsMap.utils.logging_config import stage_logging
 
     with preserved_gsmap_logging():
         logger = logging.getLogger("gsMap")

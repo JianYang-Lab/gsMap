@@ -137,8 +137,8 @@ def test_multi_gpu_wait_reports_final_progress_without_gpu():
 def test_worker_sets_affinity_before_starting_monitor(tmp_path, monkeypatch):
     import json
 
-    from gsMap import resource_usage
     from gsMap.spatial_ldsc.execution import multi_gpu_worker as worker
+    from gsMap.utils import resource_usage
 
     request = {"rank": 0, "cpus": [1, 2]}
     path = tmp_path / "request.json"

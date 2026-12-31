@@ -1,4 +1,4 @@
-from gsMap.logging_config import logged_stage
+from gsMap.utils.logging_config import logged_stage
 
 from .find_latent_representation import (
     run_find_latent_representation as _run_find_latent_representation,

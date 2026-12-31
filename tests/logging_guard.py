@@ -11,7 +11,7 @@ def preserved_gsmap_logging():
     The CLI disables propagation and adds console handlers to the ``gsMap`` logger. If
     that state leaks, ``caplog`` captures nothing in every later test.
     """
-    from gsMap.logging_config import _reset_logging_for_tests
+    from gsMap.utils.logging_config import _reset_logging_for_tests
 
     logger = logging.getLogger("gsMap")
     level, propagate, disabled = logger.level, logger.propagate, logger.disabled

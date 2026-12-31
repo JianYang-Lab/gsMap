@@ -413,6 +413,36 @@ def test_umap_early_worker_uses_only_sample_and_skips_cache_hits(tmp_path, monke
     assert m._start_umap() is None
 
 
+@pytest.mark.parametrize("finished", [False, True])
+def test_report_failure_closes_owned_layout_and_marker_handles(tmp_path, monkeypatch, finished):
+    from unittest.mock import Mock
+
+    from gsMap.report.report_data import ReportDataManager
+
+    manager = ReportDataManager(
+        SimpleNamespace(
+            report_data_dir=tmp_path / "data", web_report_dir=tmp_path / "web", sample_h5ad_dict={}
+        )
+    )
+    pool, memmap = Mock(), Mock()
+    manager.gss_adata = SimpleNamespace(uns={"memmap_manager": memmap})
+    manager._umap_job = SimpleNamespace(done=lambda: finished)
+    monkeypatch.setattr(manager, "prepare_base_metadata", lambda: None)
+    monkeypatch.setattr(manager, "_start_umap", lambda: pool)
+
+    def interrupted():
+        raise OSError("interrupted marker read")
+
+    monkeypatch.setattr(manager, "prepare_gss_stats", interrupted)
+    with pytest.raises(OSError, match="interrupted marker read"):
+        manager.run()
+    pool.shutdown.assert_called_once_with(wait=True, kill_workers=not finished)
+    memmap.close.assert_called_once_with()
+    assert manager._umap_job is None
+    assert manager.gss_adata is None
+    assert not (manager.web_report_dir / "report_meta.json").exists()
+
+
 def test_prefetch_revalidates_sampled_rows_and_arrays():
     from gsMap.report.report_data import _same_layout_inputs
 

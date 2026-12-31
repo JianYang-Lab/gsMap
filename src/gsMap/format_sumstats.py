@@ -6,7 +6,7 @@ import pandas as pd
 from scipy.stats import chi2
 
 from gsMap.config import FormatSumstatsConfig
-from gsMap.logging_config import logged_stage
+from gsMap.utils.logging_config import logged_stage
 
 VALID_SNPS = {"AC", "AG", "CA", "CT", "GA", "GT", "TC", "TG"}
 logger = logging.getLogger(__name__)

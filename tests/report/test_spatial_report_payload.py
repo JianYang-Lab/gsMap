@@ -276,6 +276,14 @@ def test_3d_point_size_change_invalidates_only_3d_payload_cache(tmp_path, monkey
     assert export_spatial_3d_payloads(**options) == first
     assert manifest.stat().st_mtime_ns == before
 
+    manifest.write_text("[]")
+    assert export_spatial_3d_payloads(**options) == first
+    assert json.loads(manifest.read_text())["viewer_info"] == first
+    provenance = report_data / "spatial_3d/spatial_3d_display_spots.parquet"
+    provenance.write_bytes(b"")
+    assert export_spatial_3d_payloads(**options) == first
+    assert len(pd.read_parquet(provenance)) == 8
+
     monkeypatch.setattr(spatial_payload, "_point_size_3d", lambda n: 1.0)
     updated = export_spatial_3d_payloads(**options)
     base = _assignment_payload(web_report / "js_data/spatial_3d/spatial_3d_base.js")

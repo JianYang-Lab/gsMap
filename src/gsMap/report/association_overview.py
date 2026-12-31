@@ -13,6 +13,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .cache import outputs_current, read_manifest
+
 logger = logging.getLogger(__name__)
 OVERVIEW_VERSION = 1
 N_BINS = 96
@@ -44,15 +46,15 @@ def export_association_overview(metadata, report_data_dir, js_data_dir, traits, 
         "traits": list(traits),
         "annotations": list(annotations),
     }
-    try:
-        manifest = json.loads(manifest_path.read_text())
-        if manifest["inputs"] == signature and all(
-            (js_data_dir / path).is_file() and _report_file_signature(js_data_dir / path) == stat
-            for path, stat in manifest["outputs"].items()
-        ):
-            return manifest["index"]
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
+    manifest = read_manifest(manifest_path)
+    if (
+        manifest.get("inputs") == signature
+        and isinstance(manifest.get("index"), dict)
+        and outputs_current(
+            js_data_dir, manifest.get("outputs"), "association_overview_index.js", signed=True
+        )
+    ):
+        return manifest["index"]
     required = {"sample_name", *traits, *annotations}
     if missing := required.difference(metadata.columns):
         raise ValueError(f"Association overview missing columns: {sorted(missing)}")

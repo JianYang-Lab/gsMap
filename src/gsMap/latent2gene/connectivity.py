@@ -30,8 +30,8 @@ from gsMap.latent2gene.spatial_tiles import (
     has_frequent_ties,
     query_tiles,
 )
-from gsMap.logging_config import is_interactive_output
 from gsMap.utils.cpu import available_cpu_count
+from gsMap.utils.logging_config import is_interactive_output
 
 logger = logging.getLogger(__name__)
 

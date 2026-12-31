@@ -11,7 +11,6 @@ import jax
 
 from gsMap.config import SpatialLDSCConfig
 from gsMap.config.fingerprint import warn_if_outputs_differ
-from gsMap.logging_config import logged_stage, stage_logging
 from gsMap.spatial_ldsc.data.loading import (
     FeatherAnnData,
     _load_marker_matrix,
@@ -21,6 +20,7 @@ from gsMap.spatial_ldsc.data.loading import (
     log_existing_result_statistics,
 )
 from gsMap.spatial_ldsc.execution.engine import SpatialLDSCEngine
+from gsMap.utils.logging_config import logged_stage, stage_logging
 
 logger = logging.getLogger("gsMap.spatial_ldsc_jax")
 

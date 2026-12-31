@@ -1,11 +1,12 @@
 # gsMap
 
-[![Latest release, including betas][release-badge]][release-url]
-[![Python 3.12–3.15][python-badge]][python-url]
-[![Documentation][docs-badge]][docs-url]
-[![Linux CI][test-badge]][test-url]
-[![Coverage][codecov-badge]][codecov-url]
-[![License: MIT][license-badge]][license-url]
+|               |                                                                                                      |                |                                                                                                    |
+| ------------- | ---------------------------------------------------------------------------------------------------- | -------------- | -------------------------------------------------------------------------------------------------- |
+| __Version__   | [![Latest release][release-badge]][release-url] [![Python 3.12–3.15][python-badge]][python-url]      | __Status__     | [![Project Status][status-badge]][status-url] [![Maintenance][maintenance-badge]][maintenance-url] |
+| __Activity__  | [![GitHub commits][commits-badge]][commits-url] [![Last Commit][last-commit-badge]][last-commit-url] | __Quality__    | [![Coverage][codecov-badge]][codecov-url] [![Ruff][ruff-badge]][ruff-url]                          |
+| __CI/CD__     | [![Docs][docs-badge]][docs-url] [![Linux CI][test-badge]][test-url]                                  | __Community__  | [![GitHub stars][stars-badge]][stars-url] [![GitHub forks][forks-badge]][forks-url]                |
+| __Downloads__ | [![Downloads][downloads-badge]][downloads-url]                                                       | __License__    | [![License: MIT][license-badge]][license-url] [![Nature paper DOI][doi-badge]][doi-url]            |
+| __Platform__  | [![Linux][linux-badge]][linux-url]                                                                   | __Contribute__ | [![Issues][issues-badge]][issues-url] [![PRs Welcome][pr-badge]][pr-url]                           |
 
 `gsMap` (**g**enetically informed **s**patial **map**ping of cells for complex traits)
 integrates spatial transcriptomics (ST) data with genome-wide association study (GWAS)
@@ -144,8 +145,6 @@ ______________________________________________________________________
 
 ## 📝 How to Cite
 
-[![Nature paper DOI][doi-badge]][doi-url]
-
 If you use `gsMap` in your studies, please cite:
 
 - __gsMap__: Song, L., Chen, W., Hou, J., Guo, M. & Yang, J.
@@ -168,15 +167,37 @@ and [Nature Reviews Genetics](https://www.nature.com/articles/s41576-025-00877-4
 
 [codecov-badge]: https://img.shields.io/codecov/c/github/JianYang-Lab/gsMap/main?logo=codecov&logoColor=white
 [codecov-url]: https://codecov.io/gh/JianYang-Lab/gsMap
+[commits-badge]: https://img.shields.io/github/commit-activity/m/JianYang-Lab/gsMap
+[commits-url]: https://github.com/JianYang-Lab/gsMap/commits/main
 [docs-badge]: https://img.shields.io/github/actions/workflow/status/JianYang-Lab/gsMap/docs.yml?branch=main&label=docs&logo=readthedocs&logoColor=white
 [docs-url]: https://jianyang-lab.github.io/gsMap/
 [doi-badge]: https://img.shields.io/badge/DOI-10.1038%2Fs41586--025--08757--x-blue
 [doi-url]: https://doi.org/10.1038/s41586-025-08757-x
+[downloads-badge]: https://static.pepy.tech/badge/gsMap
+[downloads-url]: https://pepy.tech/project/gsMap
+[forks-badge]: https://img.shields.io/github/forks/JianYang-Lab/gsMap
+[forks-url]: https://github.com/JianYang-Lab/gsMap/network/members
+[issues-badge]: https://img.shields.io/github/issues/JianYang-Lab/gsMap
+[issues-url]: https://github.com/JianYang-Lab/gsMap/issues
+[last-commit-badge]: https://img.shields.io/github/last-commit/JianYang-Lab/gsMap
+[last-commit-url]: https://github.com/JianYang-Lab/gsMap/commits/main
 [license-badge]: https://img.shields.io/github/license/JianYang-Lab/gsMap?color=64748b
 [license-url]: https://github.com/JianYang-Lab/gsMap/blob/main/LICENSE
-[release-badge]: https://img.shields.io/github/v/release/JianYang-Lab/gsMap?include_prereleases&label=release&logo=github&color=2563eb
-[release-url]: https://github.com/JianYang-Lab/gsMap/releases
+[linux-badge]: https://img.shields.io/badge/Linux-%E2%9C%93-success
+[linux-url]: https://github.com/JianYang-Lab/gsMap/actions/workflows/test_linux.yml
+[maintenance-badge]: https://img.shields.io/badge/Maintained%3F-yes-green.svg
+[maintenance-url]: https://github.com/JianYang-Lab/gsMap/graphs/commit-activity
+[pr-badge]: https://img.shields.io/badge/PRs-welcome-brightgreen.svg
+[pr-url]: https://github.com/JianYang-Lab/gsMap/pulls
 [python-badge]: https://img.shields.io/badge/Python-3.12%E2%80%933.15-3776AB?logo=python&logoColor=white
 [python-url]: https://jianyang-lab.github.io/gsMap/install.html
+[release-badge]: https://img.shields.io/github/v/release/JianYang-Lab/gsMap?include_prereleases&label=release&logo=github&color=2563eb
+[release-url]: https://github.com/JianYang-Lab/gsMap/releases
+[ruff-badge]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json
+[ruff-url]: https://github.com/astral-sh/ruff
+[stars-badge]: https://img.shields.io/github/stars/JianYang-Lab/gsMap
+[stars-url]: https://github.com/JianYang-Lab/gsMap/stargazers
+[status-badge]: https://www.repostatus.org/badges/latest/active.svg
+[status-url]: https://www.repostatus.org/#active
 [test-badge]: https://img.shields.io/github/actions/workflow/status/JianYang-Lab/gsMap/test_linux.yml?branch=main&label=tests&logo=githubactions&logoColor=white
 [test-url]: https://github.com/JianYang-Lab/gsMap/actions/workflows/test_linux.yml

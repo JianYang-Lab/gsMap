@@ -87,7 +87,7 @@ def export_spatialvista(
                 np.random.default_rng(2024).choice(len(frame), size=max_spots, replace=False)
             )
             frame = frame.iloc[selected]
-    frame = frame.set_index("spot", verify_integrity=True)
+    frame = frame.set_index("spot")
     frame.index = frame.index.astype(str)
     coords = frame[["3d_x", "3d_y", "3d_z"]].to_numpy(dtype=np.float64)
     if not np.isfinite(coords).all():

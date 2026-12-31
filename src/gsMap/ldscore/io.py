@@ -229,7 +229,8 @@ class PlinkBEDReader:
         self.called_samples = statistics.called_samples[valid]
         self.n = self.n_original
         self.m = int(valid.sum())
-        self.bim = bim.iloc[selected[valid]].reset_index(drop=True)[
+        self.original_indices = selected[valid]
+        self.bim = bim.iloc[self.original_indices].reset_index(drop=True)[
             ["CHR", "SNP", "CM", "BP", "A1", "A2"]
         ]
         self.bim["i"] = np.arange(self.m)

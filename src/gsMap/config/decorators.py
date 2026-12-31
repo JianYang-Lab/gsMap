@@ -5,21 +5,26 @@ Decorators for CLI and resource tracking.
 import copy
 import inspect
 import logging
-import time
 from dataclasses import fields
 from functools import wraps
 from importlib.metadata import PackageNotFoundError, distribution
 from typing import Annotated, Any, get_args, get_origin
 
-from gsMap.logging_config import resolve_project_dir_from_kwargs, stage_logging
-from gsMap.resource_usage import track_resource_usage as track_resource_usage
+from gsMap.utils.logging_config import (
+    is_interactive_output,
+    resolve_project_dir_from_kwargs,
+    stage_logging,
+)
+from gsMap.utils.resource_usage import track_resource_usage as track_resource_usage
 
 logger = logging.getLogger("gsMap")
 
 
 def show_banner(command_name: str, version: str = "unknown"):
     """Display gsMap banner and version information."""
-    command_name = command_name.replace("_", " ")
+    if not is_interactive_output():
+        logger.info("gsMap %s | %s", version, command_name.replace("_", "-"))
+        return
     logo = (
         "                                   ___  ___\n"
         "                                   |  \\/  |\n"
@@ -34,11 +39,6 @@ def show_banner(command_name: str, version: str = "unknown"):
     version_number = "Version: " + version
     print(version_number.center(80), flush=True)
     print("=" * 80, flush=True)
-    logger.info(f"Running {command_name}...")
-
-    # Record start time for the log message
-    start_time = time.strftime("%Y-%m-%d %H:%M:%S")
-    logger.info(f"Started at: {start_time}")
 
 
 def warn_superseded_distribution() -> None:
@@ -73,14 +73,9 @@ def dataclass_typer(func):
     def wrapper(**kwargs):
         project_dir = resolve_project_dir_from_kwargs(kwargs)
         with stage_logging(project_dir, func.__name__) as logging_session:
-            # Show banner
-            try:
-                from gsMap import __version__
+            from gsMap import __version__
 
-                version = __version__
-            except ImportError:
-                version = "development"
-            show_banner(func.__name__, version)
+            show_banner(logging_session.command, __version__)
             warn_superseded_distribution()
 
             # Create the config only after the project DEBUG log is active so
@@ -94,14 +89,7 @@ def dataclass_typer(func):
                 }
             )
             logging_session.record_config(config, stage=func.__name__)
-            # stage_logging tracks the CLI and Python entry points alike.
-            result = func(config)
-
-            # Record end time
-            end_time = time.strftime("%Y-%m-%d %H:%M:%S")
-            logger.info(f"Finished at: {end_time}")
-
-            return result
+            return func(config)
 
     # Build new parameters from dataclass fields
     from dataclasses import MISSING

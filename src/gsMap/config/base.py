@@ -15,7 +15,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
 
-from gsMap.logging_config import is_interactive_output
+from gsMap.utils.logging_config import is_interactive_output
 
 
 def ensure_path_exists(func):

@@ -35,7 +35,7 @@ from rich.progress import (
 from rich.table import Table
 
 from gsMap.config import DatasetType, MarkerScoreCrossSliceStrategy
-from gsMap.logging_config import is_interactive_output
+from gsMap.utils.logging_config import is_interactive_output
 from gsMap.utils.matrix_io import MatrixRowReader, plan_row_read_tasks
 
 from .connectivity import ConnectivityMatrixBuilder

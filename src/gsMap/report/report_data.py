@@ -43,6 +43,7 @@ from gsMap.config.spatial import (
 )
 from gsMap.latent2gene.marker_layout import open_marker_obs_indices
 from gsMap.latent2gene.memmap_io import MemMapDense
+from gsMap.report.cache import current_file, outputs_current, read_manifest
 from gsMap.report.diagnosis import convert_z_to_p, filter_snps, load_gwas_data
 from gsMap.report.diagnostic_io import read_diagnostic_expression
 from gsMap.report.diagnostic_plots import (
@@ -351,7 +352,7 @@ class ReportDataManager:
     def _is_step_complete(self, files: list[Path]) -> bool:
         if self.force_re_run:
             return False
-        return all(f.is_file() and f.stat().st_size > 0 for f in files)
+        return all(current_file(f) for f in files)
 
     def _start_umap(self):
         """Overlap Scanpy compilation and layout with independent report steps."""
@@ -472,9 +473,11 @@ class ReportDataManager:
         for trait in self.traits:
             csv_path = self.report_config.get_gene_diagnostic_info_save_path(trait)
             js_path = self.js_data_dir / "gss_stats" / f"gene_trait_correlation_{trait}.js"
-            if not self._is_step_complete([csv_path, js_path]):
+            if not self._is_step_complete([csv_path]):
                 traits_to_run.append(trait)
-            elif not trait_payload_current(js_path, "GSMAP_GENE_TRAIT_CORRELATION"):
+            elif not current_file(js_path, source=csv_path) or not trait_payload_current(
+                js_path, "GSMAP_GENE_TRAIT_CORRELATION"
+            ):
                 self._export_single_pcc_js(
                     trait, _read_report_csv(csv_path, labels=["gene", "trait"])
                 )
@@ -623,14 +626,8 @@ class ReportDataManager:
 
         # The cached SNP highlighter depends on the requested top-gene limit.
         # Only this stage needs invalidation; full PCC tables remain reusable.
-        try:
-            previous = json.loads((self.web_report_dir / "report_meta.json").read_text())
-            top_genes_current = (
-                isinstance(previous, dict)
-                and previous.get("top_corr_genes") == self.report_config.top_corr_genes
-            )
-        except (OSError, ValueError):
-            top_genes_current = False
+        previous = read_manifest(self.web_report_dir / "report_meta.json")
+        top_genes_current = previous.get("top_corr_genes") == self.report_config.top_corr_genes
 
         # Determine which traits need Manhattan data
         traits_to_run = []
@@ -638,14 +635,16 @@ class ReportDataManager:
         for trait in self.traits:
             csv_path = manhattan_dir / f"{trait}_manhattan.csv"
             js_path = self.js_data_dir / f"manhattan_{trait}.js"
-            if not top_genes_current or not self._is_step_complete([csv_path, js_path]):
+            if not top_genes_current or not self._is_step_complete([csv_path]):
                 traits_to_run.append(trait)
             else:
                 ticks = _load_chrom_tick_positions(csv_path)
                 if ticks:
                     chrom_tick_positions[trait] = ticks
-                    if not _manhattan_js_has_embedded_ticks(js_path) or not trait_payload_current(
-                        js_path, "GSMAP_MANHATTAN"
+                    if (
+                        not current_file(js_path, source=csv_path)
+                        or not _manhattan_js_has_embedded_ticks(js_path)
+                        or not trait_payload_current(js_path, "GSMAP_MANHATTAN")
                     ):
                         logger.info(f"Updating cached Manhattan payload metadata for {trait}...")
                         _export_single_manhattan_js(trait, csv_path, self.js_data_dir)
@@ -669,12 +668,14 @@ class ReportDataManager:
 
         # Load gene ref
         genes_file = self.report_data_dir / "gene_list.csv"
-        gene_names_ref = pd.read_csv(genes_file)["gene"].tolist() if genes_file.exists() else []
-
-        gene_names_ref_set = set(gene_names_ref)
+        gene_names_ref_set = (
+            set(_read_report_csv(genes_file, labels=["gene"])["gene"])
+            if genes_file.exists()
+            else set()
+        )
         target_gene_indices = np.flatnonzero(
             weight_adata.var_names.isin(gene_names_ref_set)
-            & (weight_adata.var_names != "unmapped")
+            & ~weight_adata.var_names.isin(["Unmapped", "unmapped"])
         )
         target_genes = weight_adata.var_names.to_numpy(dtype=str)[target_gene_indices]
         weight_matrix = weight_adata.X
@@ -701,7 +702,11 @@ class ReportDataManager:
         def prepare_trait(trait: str) -> tuple[str, dict]:
             started = time.perf_counter()
             trait_pcc_file = self.report_config.get_gene_diagnostic_info_save_path(trait)
-            trait_pcc_df = pd.read_csv(trait_pcc_file) if trait_pcc_file.exists() else None
+            trait_pcc_df = (
+                _read_report_csv(trait_pcc_file, labels=["gene"])
+                if trait_pcc_file.exists()
+                else None
+            )
             ticks = _prepare_manhattan_for_trait(
                 self.report_config,
                 trait,
@@ -775,6 +780,11 @@ class ReportDataManager:
         )
 
         visualizer = VisualizeRunner(self.report_config)
+        previous_meta = read_manifest(self.web_report_dir / "report_meta.json")
+        origin_changed = previous_meta.get("plot_origin") != self.report_config.plot_origin
+
+        def plots_current(paths):
+            return not origin_changed and self._is_step_complete(paths)
 
         n_samples = len(self.sample_names)
         n_cols = min(8, max(1, math.ceil(math.sqrt(n_samples))))
@@ -795,24 +805,18 @@ class ReportDataManager:
                 sample: sample_plot_dir / f"sample_{safe_name(sample)}.png"
                 for sample in self.sample_names
             }
-            try:
-                previous_meta = json.loads((self.web_report_dir / "report_meta.json").read_text())
-            except (OSError, ValueError):
-                previous_meta = {}
-            if not isinstance(previous_meta, dict):
-                previous_meta = {}
             labels_changed = previous_meta.get(
                 "trait_labels", {trait: trait for trait in self.traits}
             ) != trait_labels(self.report_config, self.traits)
             missing_trait_plots = {
                 trait
                 for trait, path in trait_paths.items()
-                if labels_changed or not self._is_step_complete([path])
+                if labels_changed or not plots_current([path])
             }
             missing_sample_plots = {
                 sample
                 for sample, path in sample_paths.items()
-                if labels_changed or not self._is_step_complete([path])
+                if labels_changed or not plots_current([path])
             }
             if missing_trait_plots or missing_sample_plots:
                 overview_cache = MultiSampleSpatialRasterCache(obs_data, self.sample_names)
@@ -882,7 +886,7 @@ class ReportDataManager:
             n_cols,
             self.web_report_dir,
             self.report_data_dir,
-            self._is_step_complete,
+            plots_current,
             load_gss_for_plots,
             reserved_workers=self._umap_job.active_workers() if self._umap_job else 0,
         )
@@ -1334,7 +1338,7 @@ def _load_ldsc_results(
 
     ldsc_results = pd.read_parquet(report_config.ldsc_combined_parquet_path)
     if "spot" in ldsc_results.columns:
-        ldsc_results.set_index("spot", inplace=True)
+        ldsc_results = ldsc_results.set_index("spot")
 
     assert "sample_name" in ldsc_results.columns, (
         "LDSC combined results must have 'sample_name' column."
@@ -1832,8 +1836,7 @@ def _calculate_gene_annotation_stats(
             "Median_GSS": grouped_gss.max().to_numpy(),
         }
     )
-    gene_stats.dropna(subset=["Median_GSS"], inplace=True)
-    return gene_stats
+    return gene_stats.dropna(subset=["Median_GSS"])
 
 
 def _calculate_pcc_for_traits_fast(
@@ -1890,7 +1893,7 @@ def _save_pcc_for_trait(
     trait_pcc = pd.DataFrame({"gene": gene_names, "PCC": pccs, "trait": trait})
     if gene_stats is not None:
         trait_pcc = trait_pcc.merge(gene_stats, on="gene", how="left")
-    trait_pcc.sort_values("PCC", ascending=False, inplace=True)
+    trait_pcc = trait_pcc.sort_values("PCC", ascending=False)
     _atomic_to_csv(
         trait_pcc,
         report_config.get_gene_diagnostic_info_save_path(trait),
@@ -1901,16 +1904,16 @@ def _save_pcc_for_trait(
 
 def _export_single_manhattan_js(trait: str, csv_path: Path, js_data_dir: Path):
     """Export single trait Manhattan data to JS."""
-    df = pd.read_csv(csv_path)
+    df = _read_report_csv(csv_path, labels=["GENE", "SNP"])
     if "P" in df.columns and "logp" not in df.columns:
         df["logp"] = -np.log10(df["P"] + 1e-300)
 
     data_struct = {
         "x": df["BP_cum"].tolist(),
         "y": df["logp"].tolist(),
-        "gene": df["GENE"].fillna("").tolist(),
+        "gene": df["GENE"].replace("None", "").fillna("").tolist(),
         "chr": df["CHR"].astype(int).tolist(),
-        "snp": df["SNP"].tolist() if "SNP" in df.columns else [],
+        "snp": df["SNP"].fillna("").tolist() if "SNP" in df.columns else [],
         "is_top": df["is_top_pcc"].astype(int).tolist() if "is_top_pcc" in df.columns else [],
         "bp": df["BP"].astype(int).tolist() if "BP" in df.columns else [],
         "chrom_ticks": {
@@ -2059,8 +2062,8 @@ def _prepare_manhattan_for_trait(
     from gsMap.utils.manhattan_plot import _ManhattanPlot
 
     sumstats_file = report_config.sumstats_config_dict.get(trait)
-    if not sumstats_file or not Path(sumstats_file).exists():
-        return {}
+    if not sumstats_file or not Path(sumstats_file).is_file():
+        raise FileNotFoundError(f"Missing GWAS summary statistics for {trait}: {sumstats_file}")
 
     logger.info(f"Processing Manhattan for {trait}...")
     gwas_data = load_gwas_data(
@@ -2267,7 +2270,7 @@ def _render_gene_diagnostic_plots_refactored(
     for trait in traits:
         pcc_path = report_config.get_gene_diagnostic_info_save_path(trait)
         if pcc_path.exists():
-            group = pd.read_csv(pcc_path)
+            group = _read_report_csv(pcc_path, labels=["gene"])
             genes = group.sort_values("PCC", ascending=False).head(top_n)["gene"].tolist()
             trait_top_genes[trait] = genes
 
@@ -2275,7 +2278,6 @@ def _render_gene_diagnostic_plots_refactored(
 
     logger.info("Checking completeness for diagnostic plots...")
 
-    force_re_run = getattr(report_config, "force_report_re_run", False)
     targets_by_pair: dict[tuple[str, str], list[tuple[Path, Path]]] = {}
     expected_paths: list[Path] = []
     for sample_name in sample_names_sorted:
@@ -2290,17 +2292,12 @@ def _render_gene_diagnostic_plots_refactored(
     requests_by_sample: dict[str, list[dict]] = {}
     alias_only_pairs = 0
     for (sample_name, gene), targets in targets_by_pair.items():
-        complete_targets = [
-            (exp_path, gss_path)
-            for exp_path, gss_path in targets
-            if exp_path.is_file()
-            and exp_path.stat().st_size > 0
-            and gss_path.is_file()
-            and gss_path.stat().st_size > 0
-        ]
-        if not force_re_run and complete_targets:
-            source_exp, source_gss = complete_targets[0]
+        reusable = next((pair for pair in targets if is_step_complete_func(pair)), None)
+        if reusable is not None:
+            source_exp, source_gss = reusable
             for exp_path, gss_path in targets:
+                if (exp_path, gss_path) == reusable:
+                    continue
                 if not is_step_complete_func([exp_path]):
                     _materialize_plot_alias(source_exp, exp_path)
                 if not is_step_complete_func([gss_path]):
@@ -2844,28 +2841,16 @@ def _per_sample_spatial_outputs_current(data_dir: Path, js_data_dir: Path, meta:
         return False  # Re-export the tiny empty index; never retain a section payload index.
     metadata_file = data_dir / "spot_metadata.csv"
     manifest_path = js_data_dir / "sample_spatial_manifest.json"
-    if not metadata_file.is_file() or metadata_file.stat().st_size == 0:
-        return False
-    if not manifest_path.is_file() or manifest_path.stat().st_size == 0:
+    if not current_file(metadata_file):
         return False
 
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-
+    manifest = read_manifest(manifest_path)
     if manifest.get("version") != SPATIAL_PAYLOAD_VERSION:
         return False
     if manifest.get("signature") != _sample_spatial_export_signature(data_dir, meta):
         return False
 
-    outputs = manifest.get("outputs")
-    if not isinstance(outputs, list) or not outputs:
-        return False
-    return all(
-        (js_data_dir / filename).is_file() and (js_data_dir / filename).stat().st_size > 0
-        for filename in outputs
-    )
+    return outputs_current(js_data_dir, manifest.get("outputs"), "sample_index.js")
 
 
 def _export_annotation_schemas_js(
@@ -3013,21 +2998,14 @@ def _cauchy_payload_token(*parts: str) -> str:
 
 def _cauchy_payloads_current(cauchy_file: Path, js_data_dir: Path) -> bool:
     manifest_path = js_data_dir / "cauchy_manifest.json"
-    if not cauchy_file.is_file() or not manifest_path.is_file():
+    if not current_file(cauchy_file):
         return False
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+    manifest = read_manifest(manifest_path)
     if manifest.get("version") != CAUCHY_PAYLOAD_VERSION:
         return False
     if manifest.get("source") != _report_file_signature(cauchy_file):
         return False
-    outputs = manifest.get("outputs", [])
-    return bool(outputs) and all(
-        (js_data_dir / relative).is_file() and (js_data_dir / relative).stat().st_size > 0
-        for relative in outputs
-    )
+    return outputs_current(js_data_dir, manifest.get("outputs"), "cauchy_index.js")
 
 
 def _compact_cauchy_payload(frame: pd.DataFrame, *, drop_columns: set[str]) -> str:

@@ -434,11 +434,8 @@ def test_gene_projection_and_validation():
         prepare_moment_design(a, prepared, 1)
 
 
-def test_small_gpu_solver_matches_independent_double_precision_delete_block_fits():
-    import jax
-
-    from gsMap.spatial_ldsc.kernels.packed_jackknife import finish_moments
-
+@pytest.mark.parametrize("backend", ["cpu", "jax"])
+def test_moment_solver_matches_independent_double_precision_delete_block_fits(backend):
     # Keep the input tiles FP32, like Triton. This tiny layout also exercises
     # multiple traits, the 14-field ordering and a near-collinear spatial term.
     rng = np.random.default_rng(572)
@@ -453,10 +450,21 @@ def test_small_gpu_solver_matches_independent_double_precision_delete_block_fits
     r, c = np.triu_indices(4)
     packed = np.concatenate((xx[..., r, c], xy), axis=-1).swapaxes(-1, -2).astype("f4")
     nbar = np.array([14000, 97000], dtype=np.float32)
-    was_enabled = jax.config.x64_enabled
-    result = np.asarray(finish_moments(blocks, packed, nbar))
-    assert was_enabled == jax.config.x64_enabled
-    assert result.dtype == np.float32
+    if backend == "cpu":
+        from gsMap.spatial_ldsc.backends.cpu_moments import _solve_group
+
+        out = np.empty((traits, cells, 2), dtype=np.float64)
+        _solve_group(packed.sum(axis=2, dtype=np.float64), nbar, out)
+        result = out.swapaxes(1, 2)
+    else:
+        import jax
+
+        from gsMap.spatial_ldsc.kernels.packed_jackknife import finish_moments
+
+        was_enabled = jax.config.x64_enabled
+        result = np.asarray(finish_moments(blocks, packed, nbar))
+        assert was_enabled == jax.config.x64_enabled
+        assert result.dtype == np.float32
     # The independent fit below uses the original (unpacked) design products.
     xx, xy = xx.sum(axis=2), xy.sum(axis=2)
     total, rhs = xx.sum(axis=1, keepdims=True), xy.sum(axis=1, keepdims=True)

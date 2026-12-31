@@ -9,7 +9,7 @@ from jinja2 import Template
 import gsMap
 from gsMap.config import QuickModeConfig
 from gsMap.config.report_config import should_export_spatialvista
-from gsMap.logging_config import logged_stage
+from gsMap.utils.logging_config import logged_stage
 
 from .report_data import ReportDataManager, _atomic_write_text
 

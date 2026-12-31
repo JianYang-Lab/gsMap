@@ -34,6 +34,7 @@ def test_volume_report_and_resume(tmp_path):
         annotation="celltype",
         sumstats_config_dict={"IQ": gwas},
         start_step="report",
+        generate_multi_sample_plots=True,
     )
     data.write_h5ad(config.concatenated_latent_adata_path)
     associations = pd.DataFrame(
@@ -80,6 +81,7 @@ def test_volume_report_and_resume(tmp_path):
     assert _report_visualization_config_matches(config)
     missing = sum(get_report_missing_files(config), [])
     assert not any("spatial_2d" in str(p) or "gene_diagnostic_plots" in str(p) for p in missing)
+    assert not any("spatial_plots" in str(p) for p in missing)
     # Choosing a different coordinate array invalidates the report cache.
     config.spatial_key = "other_xyz"
     assert not _report_visualization_config_matches(config)

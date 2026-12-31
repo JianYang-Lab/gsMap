@@ -16,7 +16,7 @@ def main():
         os.sched_setaffinity(0, request["cpus"])
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     # The sampler thread must inherit this worker's assigned CPU affinity.
-    from gsMap.resource_usage import track_resource_usage
+    from gsMap.utils.resource_usage import track_resource_usage
 
     return track_resource_usage(run_worker)(request)
 

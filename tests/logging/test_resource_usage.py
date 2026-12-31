@@ -11,9 +11,51 @@ from types import SimpleNamespace
 import psutil
 import pytest
 
-from gsMap import resource_usage as usage
 from gsMap.config.decorators import dataclass_typer
-from gsMap.logging_config import logged_stage, stage_logging
+from gsMap.utils import resource_usage as usage
+from gsMap.utils.logging_config import logged_stage, stage_logging
+
+
+def test_heartbeat_uses_the_existing_sampler(monkeypatch):
+    ready = threading.Event()
+    observed = []
+
+    def capture(label, process, *, cpu_percent):
+        observed.append((label, threading.current_thread().name, process.pid, cpu_percent))
+        ready.set()
+
+    monkeypatch.setattr(usage, "log_resource_snapshot", capture)
+    monitor = usage.ResourceMonitor(interval=0.01, heartbeat_seconds=0.02)
+    monitor.start()
+    try:
+        assert ready.wait(timeout=5)
+    finally:
+        monitor.close()
+    label, name, pid, cpu = observed[0]
+    assert label == "Resource heartbeat"
+    assert name == "gsmap-resource-monitor"
+    assert pid == monitor.process.pid
+    assert cpu >= 0
+
+
+def test_snapshot_unavailable_counters_and_missing_pss(monkeypatch, caplog):
+    process = SimpleNamespace(pid=42, memory_info=lambda: SimpleNamespace(rss=10, vms=20))
+    monkeypatch.setattr(usage.Path, "read_text", lambda self: "Pss:")
+    assert usage._pss_bytes(process) is None
+    snapshot = usage._resource_snapshot(process)
+    assert snapshot["read_bytes"] is None
+    assert snapshot["cgroup_limit_bytes"] is None
+
+    def unavailable():
+        raise psutil.AccessDenied()
+
+    process.children = lambda **kwargs: unavailable()
+    process.cpu_times = lambda: SimpleNamespace(user=1, system=2)
+    assert not usage._snapshot(process, include_pss=False)["complete"]
+    process.memory_info = unavailable
+    with caplog.at_level(logging.DEBUG, logger="gsMap"):
+        usage.log_resource_snapshot("heartbeat", process, cpu_percent=None)
+    assert "heartbeat unavailable" in caplog.text
 
 
 class Process:
@@ -169,8 +211,9 @@ def test_components_at_rss_peak_are_not_independent_maxima(monkeypatch, caplog):
         rss_bytes=200, rss_anon_bytes=80, rss_file_bytes=120, rss_shmem_bytes=0, swap_bytes=20
     )
     assert result["memory_at_peak_tree_rss"] == result["memory_at_peak_rss"]
-    with caplog.at_level(logging.INFO, logger="gsMap"):
+    with caplog.at_level(logging.DEBUG, logger="gsMap"):
         usage.log_resource_usage(result)
+    assert sum(r.levelno == logging.INFO for r in caplog.records) == 1
     assert "not additive" in caplog.text
     assert "same status read" in caplog.text
     assert "not a minimum-RAM estimate" in caplog.text
@@ -236,7 +279,7 @@ def test_tracking_failure_does_not_mask_original_error(monkeypatch, caplog):
     with caplog.at_level(logging.INFO, logger="gsMap"):
         with pytest.raises(ValueError, match="analysis error"):
             fail()
-    assert "main-process RSS): n/a" in caplog.text
+    assert "peak RSS: n/a" in caplog.text
     assert not any(t.name == "gsmap-resource-monitor" for t in threading.enumerate())
 
 
@@ -377,7 +420,7 @@ def test_ldscore_pipeline_python_entry_tracks_resources(tmp_path, monkeypatch):
 
     pipeline = LDScorePipeline.__new__(LDScorePipeline)
     pipeline.config = SimpleNamespace(output_dir=tmp_path, annot_file="annotation")
-    monkeypatch.setattr(pipeline, "_run_with_annotation", lambda: None)
+    monkeypatch.setattr(pipeline, "_run_chromosomes", lambda mapping_data: None)
     pipeline.run()
     text = (tmp_path / "logs/latest/ldscore_weight_matrix.log").read_text()
     assert text.count("Peak memory usage") == 1

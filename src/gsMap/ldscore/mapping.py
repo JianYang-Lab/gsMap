@@ -238,8 +238,7 @@ def create_snp_feature_map(
 
             # Ensure columns exist before selecting
             output_cols = [c for c in output_cols if c in joined.columns]
-            curated_mapping_df = joined[output_cols].copy()
-            curated_mapping_df.rename(columns={"Start": "SNP_BP"}, inplace=True)
+            curated_mapping_df = joined[output_cols].rename(columns={"Start": "SNP_BP"})
 
     else:
         raise ValueError(f"Unknown mapping_type: {mapping_type}")

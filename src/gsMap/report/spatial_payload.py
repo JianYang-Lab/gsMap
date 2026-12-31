@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 from gsMap.config.gwas import trait_file_token
+from gsMap.report.cache import current_file, outputs_current, read_manifest
 from gsMap.utils.atomic_io import atomic_output, atomic_write_text
 
 if TYPE_CHECKING:
@@ -385,13 +386,6 @@ def _point_size_2d(coordinates: np.ndarray) -> float:
     return _point_geometry_2d(coordinates)["point_size"]
 
 
-def _outputs_exist(root: Path, outputs: list[str]) -> bool:
-    return bool(outputs) and all(
-        (root / relative_path).is_file() and (root / relative_path).stat().st_size > 0
-        for relative_path in outputs
-    )
-
-
 def export_spatial_3d_payloads(
     metadata: pd.DataFrame,
     traits: list[str],
@@ -456,14 +450,14 @@ def export_spatial_3d_payloads(
     provenance_path = data_dir / "spatial_3d_display_spots.parquet"
     manifest_path = data_dir / "spatial_3d_manifest.json"
     if not force and manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            manifest = {}
+        manifest = read_manifest(manifest_path)
         if (
             manifest.get("signature") == signature
-            and _outputs_exist(web_report_dir, manifest.get("outputs", []))
-            and provenance_path.is_file()
+            and isinstance(manifest.get("viewer_info"), dict)
+            and outputs_current(
+                web_report_dir, manifest.get("outputs"), "js_data/spatial_3d/spatial_3d_index.js"
+            )
+            and current_file(provenance_path)
         ):
             logger.info("Compact 3D viewer payloads are current. Skipping export.")
             return manifest.get("viewer_info")

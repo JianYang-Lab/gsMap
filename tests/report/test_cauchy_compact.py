@@ -211,11 +211,9 @@ def test_compact_cauchy_matches_dataframe_reference(compact_cauchy_inputs, sampl
     key_columns = ["trait", "annotation"]
     if sample_level:
         key_columns.append("sample_name")
-    compact.sort_values(key_columns, inplace=True, ignore_index=True)
-    reference.sort_values(key_columns, inplace=True, ignore_index=True)
     pd.testing.assert_frame_equal(
-        compact,
-        reference,
+        compact.sort_values(key_columns, ignore_index=True),
+        reference.sort_values(key_columns, ignore_index=True),
         check_dtype=False,
         rtol=1e-13,
         atol=1e-300,

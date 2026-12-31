@@ -40,7 +40,6 @@ from scipy.sparse import csr_matrix
 
 from gsMap.config import LatentToGeneConfig
 from gsMap.config.latent2gene_config import ExpressionDataType, validate_expression_contract
-from gsMap.logging_config import is_interactive_output
 from gsMap.utils.expression_qc import (
     canonical_expression_block,
     expression_row_metrics,
@@ -48,6 +47,7 @@ from gsMap.utils.expression_qc import (
     validate_expression_values,
 )
 from gsMap.utils.h5ad import read_dataframe_columns
+from gsMap.utils.logging_config import is_interactive_output
 
 from .memmap_io import MemMapDense
 from .rank_layout import RANK_ROW_KEY, rank_layout, spatial_write_order

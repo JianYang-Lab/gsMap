@@ -14,7 +14,7 @@ from rich.panel import Panel
 from gsMap.config import LatentToGeneConfig
 from gsMap.config.fingerprint import record_fingerprint, warn_if_outputs_differ
 from gsMap.config.latent2gene_config import rank_checkpoint_present
-from gsMap.logging_config import is_interactive_output, logged_stage
+from gsMap.utils.logging_config import is_interactive_output, logged_stage
 
 from .marker_scores import MarkerScoreCalculator
 from .memmap_io import MemMapDense

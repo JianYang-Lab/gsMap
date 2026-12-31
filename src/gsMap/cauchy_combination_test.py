@@ -22,8 +22,8 @@ import scipy as sp
 from anndata.io import read_elem
 
 from gsMap.config.fingerprint import record_fingerprint
-from gsMap.logging_config import logged_stage
 from gsMap.utils.atomic_io import atomic_output
+from gsMap.utils.logging_config import logged_stage
 
 if TYPE_CHECKING:
     from gsMap.config.cauchy_config import CauchyCombinationConfig
@@ -694,7 +694,7 @@ def _result_frame(rows: list[dict[str, object]], sample_level: bool) -> pd.DataF
         sort_columns = ["trait", "p_median"]
         if sample_level:
             sort_columns.insert(0, "sample_name")
-        frame.sort_values(sort_columns, inplace=True)
+        frame = frame.sort_values(sort_columns)
     return frame
 
 
