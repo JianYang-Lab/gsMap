@@ -166,11 +166,31 @@ class StEmbeding(nn.Module):
         z = torch.cat(z_list, dim=1)
         return self.decoder["classification"](z, batch)
 
-    def encode(self, x_list, batch=None, sample=True):
-        """Return batch-invariant encoder outputs for downstream embeddings."""
+    def sample_noise(self, n_rows, batch_rows):
+        """Draw the standard normal posterior noise of ``n_rows`` rows for every encoder.
+
+        The random stream equals encoding consecutive batches of ``batch_rows`` rows.
+        Returns ``None`` for deterministic encoders.
+        """
+        if not self.encoder[0].variational:
+            return None
+        weight = self.encoder[0].fc_mean.weight
+        noise = [weight.new_empty((n_rows, weight.shape[0])) for _ in self.encoder]
+        for start in range(0, n_rows, batch_rows):
+            for values in noise:
+                values[start : start + batch_rows].normal_()
+        return noise
+
+    def encode(self, x_list, batch=None, sample=True, noise=None):
+        """Return batch-invariant encoder outputs for downstream embeddings.
+
+        ``noise`` optionally supplies standard normal posterior noise per encoder.
+        """
 
         z_list = []
         for eid in range(self.z_num):
-            z = self.encoder[eid](x_list[eid], sample=sample)
+            z = self.encoder[eid](
+                x_list[eid], sample=sample, noise=None if noise is None else noise[eid]
+            )
             z_list.append(z)
         return z_list

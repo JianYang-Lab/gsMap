@@ -106,7 +106,7 @@ class Encoder(nn.Module):
 
         return self.fc_mean(self._encode_hidden(x))
 
-    def forward(self, x, sample=True):
+    def forward(self, x, sample=True, noise=None):
         h = self._encode_hidden(x)
         mu = self.fc_mean(h)
         self.mu = mu
@@ -116,6 +116,8 @@ class Encoder(nn.Module):
         logvar = self.fc_var(h)
         self.sigma = logvar.exp().sqrt()
         self.dist = Normal(self.mu, self.sigma)
+        if noise is not None:
+            return self.mu + noise * self.sigma
         return self.dist.rsample() if sample else self.mu
 
     def kl_loss(self):

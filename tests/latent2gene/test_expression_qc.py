@@ -48,6 +48,7 @@ def test_unsorted_rank_input_keeps_distinct_columns_even_after_permutation(
             "e16", path, 0, np.array([True, False, True]), "X", ("1", "0", "2", "3")
         )
     ).X
+    (loaded,) = loaded.blocks(2)
     assert loaded.dtype == np.float32
     assert loaded.nnz == 5
     assert not loaded.has_sorted_indices
@@ -78,6 +79,7 @@ def test_duplicate_csr_rank_columns_use_original_reduction(tmp_path, monkeypatch
     loaded = rank._read_rank_input(
         rank._RankInputRequest("e16", path, 0, np.ones(2, dtype=bool), "X", ("2", "0", "1"))
     ).X
+    (loaded,) = loaded.blocks(2)
     assert loaded.has_canonical_format
     assert loaded.nnz == 3
     np.testing.assert_array_equal(loaded.toarray(), matrix.toarray()[:, [2, 0, 1]])

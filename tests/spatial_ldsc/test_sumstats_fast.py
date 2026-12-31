@@ -14,15 +14,22 @@ from gsMap.spatial_ldsc.data import loading, sumstats
 from gsMap.spatial_ldsc.data.sumstats import read_reference_sumstats
 
 
+def first_rows(snps, reference):
+    ids = sumstats._StringColumn(1)  # also covers growing columns
+    for chunk in [*snps.chunks, *getattr(reference, "chunks", [reference])]:
+        ids.append(chunk)
+    return sumstats._reference_rows(ids, len(snps))
+
+
 def test_exact_utf8_lookup_with_chunk_offsets_and_hash_collisions(monkeypatch):
     # 'ab' and 'bX' produce the same decimal hash; 'ab' is duplicated.
     snps = pa.chunked_array(
         [pa.array(["skip", "ab", "bX", "rs1"])[1:], pa.array(["chr1:1:A:T", "ab", "é", "0" * 130])]
     )
     reference = pa.chunked_array([["bX", "absent", "ab"], ["0" * 130, "é", "ab"]])
-    expected = sumstats._reference_rows(snps, reference)
+    expected = first_rows(snps, reference)
     monkeypatch.setattr(sumstats, "_MIN_FAST_LOOKUP_ROWS", 1)
-    actual = sumstats._reference_rows(snps, reference)
+    actual = first_rows(snps, reference)
     for x, y in zip(actual, expected, strict=True):
         np.testing.assert_array_equal(x, y)
     np.testing.assert_array_equal(actual[1], [1, -1, 0, 6, 5, 0])
@@ -34,7 +41,7 @@ def test_packed_lookup_skips_other_tags_but_returns_first_exact_row(monkeypatch)
     snps = pa.chunked_array([["rs1", "rs9"], ["rs9", "rs1"]])
     reference = pa.array(["rs9", "rs1", "rs1", "no-match"])
     monkeypatch.setattr(sumstats, "_MIN_FAST_LOOKUP_ROWS", 1)
-    keep, indices = sumstats._reference_rows(snps, reference)
+    keep, indices = first_rows(snps, reference)
     np.testing.assert_array_equal(keep, [True, True, False, False])
     np.testing.assert_array_equal(indices, [1, 0, 0, -1])
     # A future change in the fast lookup limit must never truncate an ID.
@@ -48,7 +55,7 @@ def test_reference_lookup_fallback_after_probe_limit(monkeypatch):
     snps = pa.chunked_array([ids, [ids[0]]])
     reference = pa.array([ids[-1], ids[0], "missing"])
     monkeypatch.setattr(sumstats, "_MIN_FAST_LOOKUP_ROWS", 1)
-    keep, indices = sumstats._reference_rows(snps, reference)
+    keep, indices = first_rows(snps, reference)
     np.testing.assert_array_equal(indices, [139, 0, -1])
     assert keep.sum() == 140
     assert not keep[-1]
@@ -161,6 +168,21 @@ def test_nonstandard_whitespace_falls_back(tmp_path, separator):
     path.write_text(separator.join(["SNP", "N", "Z"]) + "\nr1 100 1\n")
     assert read_reference_sumstats(path, pd.Index(["r1"])) is None
     assert len(loading._read_sumstats(path)) == 1
+
+
+def test_growing_columns_keep_empty_ids_nulls_and_slices(tmp_path):
+    ids = sumstats._StringColumn(1)
+    chunks = [
+        pa.array(["drop", "", None, "é", "rs1"])[1:],
+        pa.array([], type=pa.string()),
+        pa.array(["", None, "rs22"]),
+    ]
+    for chunk in chunks:
+        ids.append(chunk)
+    assert ids.to_arrow().to_pylist() == ["", None, "é", "rs1", "", None, "rs22"]
+    keep, rows = sumstats._reference_rows(ids, 5)
+    np.testing.assert_array_equal(keep, [True, True, True, True, False])
+    np.testing.assert_array_equal(rows, [1, -1])
 
 
 def test_header_only_and_no_reference_matches(tmp_path):

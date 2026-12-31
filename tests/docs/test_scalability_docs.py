@@ -101,7 +101,7 @@ def test_documented_windows_preserve_complete_neighborhoods():
     second = index.map_window(neighbors[2:])
     assert second.rows_to_read.tolist() == [2, 800]
     assert second.retained_rows == 1
-    assert second.local_neighbor_indices[0, 2] == first.local_neighbor_indices[0, 2]
+    assert second.slot_of_row[900] == first.slot_of_row[900]
 
 
 def test_overview_connects_neighbors_ranks_and_global_reference():

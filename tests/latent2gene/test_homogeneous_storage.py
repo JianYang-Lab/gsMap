@@ -134,5 +134,5 @@ def test_missing_neighbor_is_read_safe_but_remains_invalid_in_anndata() -> None:
     )
 
     np.testing.assert_array_equal(cell_indices, [0, 1])
-    np.testing.assert_array_equal(compute_neighbors, [[0, 0], [1, 0]])
+    np.testing.assert_array_equal(compute_neighbors[:], [[0, 0], [1, 0]])
     np.testing.assert_array_equal(adata.obsm["gsMap_homo_indices"], [[0, -1], [1, 0]])

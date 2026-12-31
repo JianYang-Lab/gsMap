@@ -9,7 +9,7 @@ import torch
 
 from gsMap.find_latent.gnn.gcn import (
     GCN,
-    build_legacy_spatial_graph,
+    build_graph_for_mode,
     build_radius_spatial_graph,
     build_spatial_graph,
 )
@@ -99,14 +99,10 @@ def test_knn_handles_one_node_and_k_larger_than_section():
     np.testing.assert_array_equal(np.bincount(edges[:, 0], minlength=3), 2)
 
 
-def test_legacy_graph_retains_documented_direction_defect():
-    coords = np.asarray([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]])
-    edges = build_legacy_spatial_graph(coords, query_neighbors=3)
-    edge_set = {tuple(edge) for edge in edges if edge[0] != edge[1]}
-
-    assert edge_set
-    assert all(source < target for source, target in edge_set)
-    assert any((target, source) not in edge_set for source, target in edge_set)
+@pytest.mark.parametrize("mode", ["legacy_bug", "legacy_symmetric"])
+def test_removed_legacy_graph_modes_are_rejected(mode):
+    with pytest.raises(ValueError, match="graph_mode must be one of"):
+        build_graph_for_mode(np.zeros((3, 2)), np.arange(3), mode, n_neighbors=1)
 
 
 def test_weighted_radius_graph_has_symmetric_edges_and_weights():
@@ -185,15 +181,6 @@ def test_gcn_weighted_in_degrees_and_existing_loops():
     )
     result = GCN(K=2)(torch.eye(5), edges, weights)
     torch.testing.assert_close(result, torch.cat((expected, expected @ expected), dim=1))
-
-
-def test_gcn_legacy_uses_source_degrees():
-    edges = torch.tensor([[0, 0, 0], [1, 2, 3]])
-    expected = torch.eye(4)
-    expected[0, 0] = 0.25
-    expected[1:, 0] = 0.5
-    result = GCN()(torch.eye(4), edges, legacy_normalization=True)
-    torch.testing.assert_close(result, expected)
 
 
 def test_training_data_scatter_is_invariant_to_interleaved_batches():

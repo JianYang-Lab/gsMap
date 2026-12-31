@@ -3,8 +3,10 @@ from types import SimpleNamespace
 import anndata as ad
 import numpy as np
 import pytest
+import scanpy as sc
 import scipy.sparse as sp
 
+from gsMap.find_latent.hvg import CountBlock, pearson_residual_variances
 from gsMap.find_latent.st_process import _section_hvg, find_common_hvg
 
 
@@ -16,19 +18,41 @@ def _adata(sparse=True):
     return result
 
 
-def _fit(adata):
-    return _section_hvg(adata, is_count_data=True, n_top_genes=100, sample_name="test")
+def _blocks(matrix, rows=30):
+    matrix = sp.csr_matrix(matrix)
+    return [
+        CountBlock.from_csr(matrix[start : start + rows])
+        for start in range(0, matrix.shape[0], rows)
+    ]
 
 
-@pytest.mark.parametrize("sparse", [True, False])
-def test_zero_cell_injection_does_not_change_hvg_or_scores(sparse):
-    original = _adata(sparse)
-    empty = ad.AnnData(
-        sp.csr_matrix((1, original.n_vars)) if sparse else np.zeros((1, original.n_vars)),
-        var=original.var.copy(),
+def _fit(adata, is_count_data=True):
+    return _section_hvg(
+        _blocks(adata.X),
+        adata.var_names,
+        is_count_data=is_count_data,
+        n_top_genes=100,
+        sample_name="test",
     )
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int64])
+@pytest.mark.parametrize("scale", [1, 70_000])
+def test_residual_variances_equal_scanpy(dtype, scale):
+    data = _adata()[:, :400].copy()
+    data.X = data.X.astype(dtype)
+    data.X.data[::7] *= scale  # Exceeds the narrow integer storage for the larger scale.
+    observed = pearson_residual_variances(_blocks(data.X), np.arange(data.n_vars))
+    selected = _fit(data)[0].highly_variable
+    sc.experimental.pp.highly_variable_genes(data, n_top_genes=100, theta=100)
+    np.testing.assert_array_equal(observed, data.var.residual_variances)
+    np.testing.assert_array_equal(selected, data.var.highly_variable)
+
+
+def test_zero_cell_injection_does_not_change_hvg_or_scores():
+    original = _adata()
+    empty = ad.AnnData(sp.csr_matrix((1, original.n_vars)), var=original.var.copy())
     dirty = ad.concat([original, empty], index_unique="-")
-    before = original.X.copy()
     clean_result, _ = _fit(original)
     result, audit = _fit(dirty)
     np.testing.assert_allclose(result.residual_variances, clean_result.residual_variances)
@@ -36,19 +60,18 @@ def test_zero_cell_injection_does_not_change_hvg_or_scores(sparse):
     assert not result.loc[original.var_names[400:], "highly_variable"].any()
     assert np.isfinite(result.residual_variances).all()
     assert audit["n_zero_cells_excluded_from_fit"] == 1
-    assert dirty.n_obs == 81
-    np.testing.assert_array_equal(
-        original.X.toarray() if sparse else original.X,
-        before.toarray() if sparse else before,
-    )
 
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, -1, 0.5])
-def test_invalid_count_values_fail(value):
+def test_invalid_count_values_fail(tmp_path, value):
     data = _adata(False)
     data.X[0, 0] = value
-    with pytest.raises(ValueError, match="HVG input test"):
-        _fit(data)
+    data.layers["counts"] = data.X
+    data.write_h5ad(tmp_path / "section.h5ad")
+    params = _params()
+    params.data_layer = "counts"
+    with pytest.raises(ValueError, match="finite|integer-valued"):
+        find_common_hvg({"section": tmp_path / "section.h5ad"}, params)
 
 
 def test_all_zero_section_fails():
@@ -58,14 +81,12 @@ def test_all_zero_section_fails():
 
 
 def test_nonfinite_score_in_unselected_gene_fails(monkeypatch):
-    def broken(adata, **kwargs):
-        adata.var["highly_variable"] = False
-        adata.var["residual_variances"] = 1.0
-        adata.var.iloc[-1, adata.var.columns.get_loc("residual_variances")] = np.nan
+    def broken(blocks, order):
+        scores = np.ones(blocks[0].n_genes)
+        scores[order[-1]] = np.nan
+        return scores
 
-    monkeypatch.setattr(
-        "gsMap.find_latent.st_process.sc.experimental.pp.highly_variable_genes", broken
-    )
+    monkeypatch.setattr("gsMap.find_latent.st_process.pearson_residual_variances", broken)
     with pytest.raises(ValueError, match="non-finite residual_variances"):
         _fit(_adata())
 
@@ -75,18 +96,20 @@ def _params():
 
 
 def test_multisection_ties_are_stable_and_section_specific_genes_survive(tmp_path, monkeypatch):
-    def ties(adata, n_top_genes, subset, **kwargs):
-        adata.var["residual_variances"] = 1.0
-        adata.var["highly_variable"] = np.arange(adata.n_vars) < n_top_genes
-        if "g0000" in adata.var_names:
-            adata.var.loc["g0000", "residual_variances"] = 3.0
+    def ties(blocks, order):
+        scores = np.ones(blocks[0].n_genes)
+        gene = genes[len(calls) // 2].index("g0000")
+        calls.append(gene)
+        if gene in order:
+            scores[gene] = 3.0
+        return scores
 
-    monkeypatch.setattr(
-        "gsMap.find_latent.st_process.sc.experimental.pp.highly_variable_genes", ties
-    )
+    calls = []
+    monkeypatch.setattr("gsMap.find_latent.st_process.pearson_residual_variances", ties)
     first = _adata(False)
     second = first.copy()
     second.X[:, 0] = 0  # Present by identity in both, expressed only in the first.
+    genes = [first.var_names.tolist(), first.var_names[::-1].tolist()]
     paths = {"first": tmp_path / "first.h5ad", "second": tmp_path / "second.h5ad"}
     first.write_h5ad(paths["first"])
     second.write_h5ad(paths["second"])
@@ -120,9 +143,7 @@ def test_saved_hvg_is_reused_without_reselection(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("Checkpoint inference must not reselect HVGs")
 
-    monkeypatch.setattr(
-        "gsMap.find_latent.st_process.sc.experimental.pp.highly_variable_genes", forbidden
-    )
+    monkeypatch.setattr("gsMap.find_latent.st_process.pearson_residual_variances", forbidden)
     assert find_common_hvg({"section": path}, _params(), saved_hvg=genes)[0] == genes
     genes[-1] = "missing"
     with pytest.raises(ValueError, match="missing from input"):
@@ -141,9 +162,7 @@ def test_too_few_expressed_common_genes_fails(tmp_path):
 def test_continuous_log_expression_retains_seurat_branch():
     data = _adata(False)
     data.X = np.log1p(data.X)
-    result, audit = _section_hvg(
-        data, is_count_data=False, n_top_genes=100, sample_name="continuous"
-    )
+    result, audit = _fit(data, is_count_data=False)
     assert "dispersions_norm" in result
     assert np.isfinite(result.dispersions_norm).all()
     assert not (result.highly_variable & ~result.expressed).any()

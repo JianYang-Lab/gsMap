@@ -144,7 +144,10 @@ def test_sectionwise_2d_writes_one_output_for_an_xyz_h5ad(tmp_path):
 
 
 class _IdentityEmbeddingModel(torch.nn.Module):
-    def encode(self, x_list, batch):
+    def sample_noise(self, n_rows, batch_rows):
+        return None
+
+    def encode(self, x_list, batch, noise=None):
         del batch
         return [x_list[0][:, :2], x_list[1][:, :2]]
 
@@ -185,7 +188,7 @@ def test_section_aware_3d_inference_uses_cross_file_graph_context(tmp_path):
         batch_label_encoder=LabelEncoder().fit(list(sample_h5ad_dict)),
     )
 
-    observed = dict(inference.infer_embedding_sections(sample_h5ad_dict))
+    observed = {name: niche for name, _, niche in inference.iter_embeddings(sample_h5ad_dict)}
 
     combined_expression = torch.from_numpy(
         np.vstack((first_adata.X.toarray(), second_adata.X.toarray()))
@@ -200,6 +203,6 @@ def test_section_aware_3d_inference_uses_cross_file_graph_context(tmp_path):
         section_labels=np.repeat([0, 1], 2),
         section_order=np.asarray([0, 1]),
     )
-    np.testing.assert_allclose(observed["slice-01"].obsm["emb_niche"], expected[:2])
-    np.testing.assert_allclose(observed["slice-02"].obsm["emb_niche"], expected[2:])
+    np.testing.assert_allclose(observed["slice-01"], expected[:2])
+    np.testing.assert_allclose(observed["slice-02"], expected[2:])
     assert list(observed) == ["slice-01", "slice-02"]

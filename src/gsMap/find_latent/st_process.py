@@ -14,6 +14,7 @@ from rich.progress import BarColumn, Progress, TaskProgressColumn, TimeRemaining
 from sklearn.preprocessing import LabelEncoder
 
 from gsMap.config import FindLatentRepresentationsConfig
+from gsMap.utils.csr_rows import select_columns, stack_rows
 
 from .gnn.gcn import (
     GCN,
@@ -22,6 +23,8 @@ from .gnn.gcn import (
     order_sections_by_median_coordinate,
     sectionwise_2d_slice_labels,
 )
+from .gnn.propagation import iter_propagated_blocks, spatial_processing_order
+from .hvg import CountBlock, pearson_residual_variances
 from .section_data import SOURCE_NAME, SOURCE_ROW, section_source
 
 logger = logging.getLogger(__name__)
@@ -30,13 +33,15 @@ _SOURCE_OBS_INDEX_KEY = SOURCE_ROW
 SOURCE_OBS_NAME = SOURCE_NAME
 _FULL_SOURCE_GRAPH_SAMPLED_FOCAL = "full_source_graph_sampled_focal"
 _TRAINING_ROWS_GRAPH_CONTEXT = "training_rows"
+_INFERENCE_BATCH_ROWS = 512
 
 
 def _dense_float32(matrix: Any) -> np.ndarray:
     """Materialize one already-bounded expression block as float32."""
 
-    dense = matrix.toarray() if sp.issparse(matrix) else np.asarray(matrix)
-    return np.asarray(dense, dtype=np.float32)
+    if sp.issparse(matrix):
+        return matrix.astype(np.float32, copy=False).toarray()
+    return np.asarray(matrix, dtype=np.float32)
 
 
 @dataclass(frozen=True)
@@ -48,71 +53,106 @@ class SectionInferenceChunk:
     focal_local_indices: np.ndarray
 
 
-@dataclass(frozen=True)
 class OrderedSectionGraphData:
-    """Graph inputs loaded from an ordered one-H5AD-per-slice collection."""
+    """Graph inputs of an ordered one-H5AD-per-slice collection.
 
-    sample_names: tuple[str, ...]
-    sample_paths: tuple[Path, ...]
-    expression: sp.csr_matrix
-    coords: np.ndarray
-    stable_ids: np.ndarray
-    section_labels: np.ndarray
-    offsets: np.ndarray
+    Coordinates are held for every spot. Expression is loaded per section and
+    kept only while a neighboring focal chunk needs it.
+    """
 
+    def __init__(self, sample_h5ad_dict: Mapping[str, str | Path], hvg: list[str], params):
+        if not sample_h5ad_dict:
+            raise ValueError("At least one H5AD slice file is required")
+        self.params = params
+        self.hvg = hvg
+        self.sample_names = tuple(map(str, sample_h5ad_dict))
+        self.sample_paths = tuple(map(Path, sample_h5ad_dict.values()))
+        coordinates = []
+        for name, path in zip(self.sample_names, self.sample_paths, strict=True):
+            source = section_source(path, params)
+            coords = source.coordinates()
+            if coords.ndim != 2 or coords.shape[1] != 3:
+                raise ValueError(
+                    "section_aware_3d requires one XYZ H5AD per slice; "
+                    f"sample {name!r} has coordinate shape {coords.shape}"
+                )
+            coordinates.append(np.asarray(coords, dtype=np.float64))
+        sizes = [len(coords) for coords in coordinates]
+        self.coords = np.concatenate(coordinates)
+        self.section_labels = np.repeat(np.arange(len(sizes), dtype=np.int32), sizes)
+        self.stable_ids = np.arange(len(self.coords), dtype=np.int64)
+        self.offsets = np.concatenate(([0], np.cumsum(sizes, dtype=np.int64)))
+        self._expression: dict[int, sp.csr_matrix] = {}
 
-def load_ordered_section_graph_data(
-    sample_h5ad_dict: Mapping[str, str | Path],
-    hvg: list[str],
-    params,
-) -> OrderedSectionGraphData:
-    """Load only graph features from an ordered one-file-per-slice input list."""
-
-    sample_items = list(sample_h5ad_dict.items())
-    if not sample_items:
-        raise ValueError("At least one H5AD slice file is required")
-
-    expression_blocks: list[sp.csr_matrix] = []
-    coordinate_blocks: list[np.ndarray] = []
-    section_blocks: list[np.ndarray] = []
-    offsets = [0]
-    sample_names: list[str] = []
-    sample_paths: list[Path] = []
-    for section_ordinal, (sample_name, source_path) in enumerate(sample_items):
-        adata = section_source(source_path, params).load(genes=hvg)
-        coords = np.asarray(adata.obsm[params.spatial_key])
-        if coords.ndim != 2 or coords.shape[1] != 3:
-            raise ValueError(
-                "section_aware_3d requires one XYZ H5AD per slice; "
-                f"sample {sample_name!r} has coordinate shape {coords.shape}"
-            )
-
-        expression = adata.X
-        expression_blocks.append(
-            expression.tocsr(copy=True)
-            if sp.issparse(expression)
-            else sp.csr_matrix(np.asarray(expression))
+    def _context_expression(self, sections, needed) -> sp.csr_matrix:
+        """Stack HVG expression of ``sections``; only ``needed`` ones hold values."""
+        for section in set(self._expression) - set(needed):
+            del self._expression[section]
+        for section in needed:
+            if section not in self._expression:
+                source = section_source(self.sample_paths[section], self.params)
+                self._expression[section] = source.load(genes=self.hvg).X.astype(np.float32)
+        sizes = np.diff(self.offsets)
+        return sp.vstack(
+            [
+                self._expression[section]
+                if section in self._expression
+                else sp.csr_matrix((sizes[section], len(self.hvg)), dtype=np.float32)
+                for section in sections
+            ],
+            format="csr",
         )
-        coordinate_blocks.append(np.array(coords, dtype=np.float64, copy=True))
-        section_blocks.append(np.full(adata.n_obs, section_ordinal, dtype=np.int32))
-        offsets.append(offsets[-1] + adata.n_obs)
-        sample_names.append(str(sample_name))
-        sample_paths.append(Path(source_path))
-        del adata, expression
 
-    expression_matrix = sp.vstack(expression_blocks, format="csr")
-    coords = np.concatenate(coordinate_blocks, axis=0)
-    section_labels = np.concatenate(section_blocks)
-    stable_ids = np.arange(coords.shape[0], dtype=np.int64)
-    return OrderedSectionGraphData(
-        sample_names=tuple(sample_names),
-        sample_paths=tuple(sample_paths),
-        expression=expression_matrix,
-        coords=coords,
-        stable_ids=stable_ids,
-        section_labels=section_labels,
-        offsets=np.asarray(offsets, dtype=np.int64),
-    )
+    def propagate(self, wanted: np.ndarray | None = None):
+        """Yield ``(global rows, propagated blocks)`` for each focal chunk.
+
+        Chunks hold complete sections plus enough neighboring sections for exact
+        propagation. ``wanted`` optionally masks the global rows to produce.
+        """
+        depth = self.params.K
+        chunks = iter_section_inference_chunks(
+            self.coords,
+            self.section_labels,
+            graph_mode="section_aware_3d",
+            target_focal_spots=self.params.inference_chunk_size,
+            propagation_depth=depth,
+            section_order=np.arange(len(self.sample_names), dtype=np.int32),
+        )
+        for chunk_number, chunk in enumerate(chunks, start=1):
+            focal = chunk.focal_local_indices
+            if wanted is not None:
+                focal = focal[wanted[chunk.focal_global_indices]]
+            if not focal.size:
+                continue
+            context = chunk.context_global_indices
+            sections = np.unique(self.section_labels[context]).tolist()
+            coords, graph = _spatial_graph(
+                self.coords[context],
+                self.stable_ids[context],
+                self.params,
+                section_labels=self.section_labels[context],
+                section_order=np.asarray(sections),
+            )
+            logger.info(
+                "Graph chunk %d: %d focal spots, %d context spots, %d directed edges",
+                chunk_number,
+                focal.size,
+                context.size,
+                graph.edges.shape[0],
+            )
+            # Sections beyond K hops only define degrees; their expression is unused.
+            focal_sections = self.section_labels[chunk.focal_global_indices[[0, -1]]]
+            needed = [
+                section
+                for section in sections
+                if focal_sections[0] - depth <= section <= focal_sections[1] + depth
+            ]
+            yield (
+                context[focal],
+                _iter_row_blocks(
+                    self._context_expression(sections, needed), coords, graph, depth, focal
+                ),
+            )
 
 
 def iter_section_inference_chunks(
@@ -213,22 +253,19 @@ def _section_labels_for_graph(adata, params) -> np.ndarray | None:
     return None
 
 
-def propagate_spatial_features(
-    expression: torch.Tensor,
+def _spatial_graph(
     coords: np.ndarray,
     stable_ids: np.ndarray,
     params,
-    gcov: GCN,
     section_labels: np.ndarray | None = None,
     section_order: np.ndarray | None = None,
-    output_indices: np.ndarray | torch.Tensor | None = None,
-) -> tuple[torch.Tensor, SpatialGraph]:
-    """Construct the configured graph and propagate one expression block."""
+) -> tuple[np.ndarray, SpatialGraph]:
+    """Return the coordinates used for neighbors and the configured graph."""
 
     from gsMap.config.spatial import spatial_coordinates
 
     coords = spatial_coordinates(
-        coords, getattr(params, "dataset_type", "spatial2D"), n_obs=expression.shape[0]
+        coords, getattr(params, "dataset_type", "spatial2D"), n_obs=len(stable_ids)
     )
     if params.graph_mode.lower() == "section_aware_3d" and params.graph_z_scale != 1.0:
         coords = np.array(coords, dtype=np.float64, copy=True)
@@ -246,25 +283,86 @@ def propagate_spatial_features(
         section_labels=section_labels,
         section_order=section_order,
     )
+    return np.asarray(coords), graph
+
+
+def propagate_spatial_features(
+    expression: torch.Tensor,
+    coords: np.ndarray,
+    stable_ids: np.ndarray,
+    params,
+    gcov: GCN,
+    section_labels: np.ndarray | None = None,
+    section_order: np.ndarray | None = None,
+    output_indices: np.ndarray | torch.Tensor | None = None,
+) -> tuple[torch.Tensor, SpatialGraph]:
+    """Construct the configured graph and propagate one expression block."""
+
+    _, graph = _spatial_graph(coords, stable_ids, params, section_labels, section_order)
     if params.graph_mode.lower() == "no_graph":
         propagated = expression.repeat(1, params.K)
-        if output_indices is not None:
-            propagated = propagated[torch.as_tensor(output_indices, dtype=torch.long)]
-        return propagated, graph
-
-    edge_index = torch.from_numpy(graph.edges.T).long()
-    edge_weight = None
-    if graph.weights is not None:
-        edge_weight = torch.from_numpy(graph.weights).to(dtype=expression.dtype)
-    propagated = gcov(
-        expression,
-        edge_index,
-        edge_weight,
-        legacy_normalization=params.graph_mode.lower() in {"legacy_bug", "legacy_symmetric"},
-    )
+    else:
+        edge_weight = None
+        if graph.weights is not None:
+            edge_weight = torch.from_numpy(graph.weights).to(dtype=expression.dtype)
+        propagated = gcov(expression, torch.from_numpy(graph.edges.T).long(), edge_weight)
     if output_indices is not None:
         propagated = propagated[torch.as_tensor(output_indices, dtype=torch.long)]
     return propagated, graph
+
+
+def _iter_row_blocks(expression, coords, graph, depth, rows):
+    """Yield ``(positions in rows, expression, propagated features)`` blocks.
+
+    Rows are processed in spatial order to keep few dense rows. The final partial
+    model batch keeps its rows because encoder rounding depends on the batch size.
+    """
+    n_full = len(rows) - len(rows) % _INFERENCE_BATCH_ROWS
+    order = np.arange(len(rows))
+    if n_full:
+        order[:n_full] = spatial_processing_order(coords[rows[:n_full]])
+    for selection, focal, propagated in iter_propagated_blocks(
+        expression, graph, depth, rows[order], block_rows=8 * _INFERENCE_BATCH_ROWS
+    ):
+        yield order[selection], focal, propagated
+
+
+def _propagate_section(section: AnnData, params, rows: np.ndarray):
+    """Propagate the HVG expression of one H5AD on its own graph."""
+    coords, graph = _spatial_graph(
+        np.asarray(section.obsm[params.spatial_key]),
+        section.obs_names.to_numpy(),
+        params,
+        section_labels=_section_labels_for_graph(section, params),
+    )
+    blocks = _iter_row_blocks(
+        section.X.astype(np.float32),
+        coords,
+        None if params.graph_mode.lower() == "no_graph" else graph,
+        params.K,
+        rows,
+    )
+    return blocks, graph.edges.shape[0]
+
+
+def human_gene_table(var: pd.DataFrame, gene_homolog_dict: dict, species: str | None = None):
+    """Return source genes to keep and their annotation indexed by human symbols.
+
+    Genes follow the mapping order; the first gene is kept for repeated symbols.
+    """
+    genes = [gene for gene in gene_homolog_dict if gene in var.index]
+    if len(genes) < 300:
+        logger.warning(f"Only {len(genes)} genes found in mapping dictionary.")
+    symbols = pd.Index([gene_homolog_dict[gene] for gene in genes])
+    first = ~symbols.duplicated()
+    if not first.all():
+        logger.info(f"Removed {(~first).sum()} duplicate human gene symbols.")
+    genes = np.asarray(genes, dtype=object)[first]
+    table = var.loc[genes].copy()
+    if species:
+        table[f"{species}_GENE_SYM"] = genes
+    table.index = symbols[first].rename("HUMAN_GENE_SYM")
+    return genes, table
 
 
 def convert_to_human_genes(adata, gene_homolog_dict: dict, species: str = None):
@@ -279,96 +377,70 @@ def convert_to_human_genes(adata, gene_homolog_dict: dict, species: str = None):
     Returns:
         adata: Processed AnnData object with human symbols as var_names
     """
-    # Identify common genes present in mapping
-    common_genes = [g for g in gene_homolog_dict.keys() if g in adata.var_names]
-
-    if len(common_genes) < 300:
-        logger.warning(f"Only {len(common_genes)} genes found in mapping dictionary.")
-
-    # Filter to these genes
-    adata = adata[:, common_genes].copy()
-
-    human_symbols = [gene_homolog_dict[g] for g in adata.var_names]
-
-    # Store original gene names if species is provided
-    if species:
-        species_col_name = f"{species}_GENE_SYM"
-        adata.var[species_col_name] = adata.var_names.values
-
-    # Update var_names to human symbols
-    adata.var_names = human_symbols
-    adata.var.index.name = "HUMAN_GENE_SYM"
-
-    # Remove duplicated genes (keep first occurrence)
-    if adata.var_names.duplicated().any():
-        n_before = adata.n_vars
-        adata = adata[:, ~adata.var_names.duplicated()].copy()
-        logger.info(f"Removed {n_before - adata.n_vars} duplicate human gene symbols.")
-
+    genes, table = human_gene_table(adata.var, gene_homolog_dict, species)
+    adata = adata[:, genes].copy()
+    adata.var = table
     return adata
 
 
-def _validate_hvg_expression(matrix, *, is_count_data, sample_name):
-    """Validate every stored value without densifying a sparse count matrix."""
-    values = matrix.data if sp.issparse(matrix) else np.asarray(matrix).reshape(-1)
-    for start in range(0, values.size, 1_000_000):
-        block = values[start : start + 1_000_000]
-        if not np.isfinite(block).all() or (block < 0).any():
-            raise ValueError(f"HVG input {sample_name}: expression must be finite and nonnegative")
-        if is_count_data and not np.equal(block, np.floor(block)).all():
-            raise ValueError(f"HVG input {sample_name}: count expression must be integer-valued")
-
-
-def _section_hvg(adata, *, is_count_data, n_top_genes, sample_name):
+def _section_hvg(blocks: list[CountBlock], var_names, *, is_count_data, n_top_genes, sample_name):
     """Fit on nonempty rows/columns only; retain the original gene universe for merging.
 
     Zero-library rows cause 0/0 in Pearson residuals. Filtering this private fit
-    view does not remove cells from training/inference or change graph density.
+    does not remove cells from training/inference or change graph density.
     A gene unexpressed in one section can still be informative in another.
+    ``blocks`` is empty afterwards for continuous data.
     """
-    _validate_hvg_expression(adata.X, is_count_data=is_count_data, sample_name=sample_name)
-    rows = np.asarray(adata.X.sum(axis=1, dtype=np.float64)).ravel() > 0
-    columns = np.asarray(adata.X.sum(axis=0, dtype=np.float64)).ravel() > 0
-    if rows.sum() < 2 or not columns.any():
+    var_names = pd.Index(var_names)
+    n_cells = sum(block.indptr.size - 1 for block in blocks)
+    blocks[:] = [block.drop_empty_rows() for block in blocks]
+    n_fit_cells = sum(block.indptr.size - 1 for block in blocks)
+    columns = np.zeros(len(var_names), dtype=bool)
+    for block in blocks:
+        columns[block.indices] = True
+    if n_fit_cells < 2 or not columns.any():
         raise ValueError(
             f"HVG input {sample_name}: fewer than two nonzero cells or no expressed genes"
         )
-    # Canonicalize before Scanpy too: its within-section cutoff may contain ties.
-    names = sorted(adata.var_names[columns])
-    fit = adata[rows, names].copy()
+    # Canonicalize before ranking too: the within-section cutoff may contain ties.
+    expressed = np.flatnonzero(columns)
+    order = expressed[np.argsort(var_names[expressed].to_numpy(dtype=object), kind="stable")]
+    n_top_genes = min(n_top_genes, len(order))
     score = "residual_variances" if is_count_data else "dispersions_norm"
     try:
         if is_count_data:
-            sc.experimental.pp.highly_variable_genes(
-                fit,
-                n_top_genes=min(n_top_genes, fit.n_vars),
-                subset=False,
-                flavor="pearson_residuals",
-                theta=100,
-                clip=None,
-            )
+            fitted = pearson_residual_variances(blocks, order)[order]
+            selected = np.argsort(np.argsort(-fitted)) < n_top_genes
         else:
+            parts = []
+            while blocks:
+                parts.append(select_columns(blocks.pop(0).to_csr(), order))
+            fit = AnnData(stack_rows(parts))
             sc.pp.highly_variable_genes(
-                fit, n_top_genes=min(n_top_genes, fit.n_vars), subset=False, flavor="seurat"
+                fit, n_top_genes=n_top_genes, subset=False, flavor="seurat"
             )
+            fitted = fit.var[score].to_numpy()
+            selected = fit.var["highly_variable"].to_numpy()
     except Exception as error:
         raise ValueError(f"HVG calculation failed for section {sample_name}: {error}") from error
-    if not np.isfinite(fit.var[score].to_numpy()).all():
+    if not np.isfinite(fitted).all():
         raise ValueError(
             f"HVG section {sample_name}: non-finite {score}; refusing partial results"
         )
-    result = pd.DataFrame(index=adata.var_names.copy())
-    result[score] = 0.0
-    result["highly_variable"] = False
-    result["expressed"] = columns
-    result.loc[fit.var_names, score] = fit.var[score].to_numpy()
-    result.loc[fit.var_names, "highly_variable"] = fit.var["highly_variable"].to_numpy()
+    scores = np.zeros(len(var_names))
+    scores[order] = fitted
+    highly_variable = np.zeros(len(var_names), dtype=bool)
+    highly_variable[order] = selected
+    result = pd.DataFrame(
+        {score: scores, "highly_variable": highly_variable, "expressed": columns},
+        index=var_names.copy(),
+    )
     audit = {
-        "n_cells": int(adata.n_obs),
-        "n_fit_cells": int(rows.sum()),
-        "n_zero_cells_excluded_from_fit": int((~rows).sum()),
-        "n_genes": int(adata.n_vars),
-        "n_fit_genes": int(columns.sum()),
+        "n_cells": n_cells,
+        "n_fit_cells": n_fit_cells,
+        "n_zero_cells_excluded_from_fit": n_cells - n_fit_cells,
+        "n_genes": len(var_names),
+        "n_fit_genes": len(order),
     }
     logger.info("HVG fit %s: %s", sample_name, audit)
     return result, audit
@@ -402,15 +474,19 @@ def find_common_hvg(
 
         for sample_name, st_file in sample_h5ad_dict.items():
             source = section_source(st_file, params)
-            adata_temp = source.load()
+            blocks = []
+            for block in source.iter_expression():
+                if saved_hvg is None:
+                    blocks.append(CountBlock.from_csr(block))
 
             is_count_data, actual_data_layer = source.is_count_data, source.layer
             input_data_types[sample_name] = is_count_data
-            cell_number.append(adata_temp.n_obs)
+            cell_number.append(len(source.keep_indices))
 
             if saved_hvg is None:
                 result, section_audit = _section_hvg(
-                    adata_temp,
+                    blocks,
+                    source.var.index,
                     is_count_data=is_count_data,
                     n_top_genes=params.feat_cell,
                     sample_name=sample_name,
@@ -422,10 +498,7 @@ def find_common_hvg(
                 variances_list.append(result)
             else:
                 # A checkpoint defines the input columns; never reselect them at inference.
-                _validate_hvg_expression(
-                    adata_temp.X, is_count_data=is_count_data, sample_name=sample_name
-                )
-                variances_list.append(pd.DataFrame(index=adata_temp.var_names.copy()))
+                variances_list.append(pd.DataFrame(index=source.var.index.copy()))
 
             progress.update(task, advance=1)
 
@@ -621,6 +694,10 @@ def create_subsampled_adata(
             all_obsm=True,
         )
 
+        # The training layer is X; attach it once after concatenation.
+        if source.layer != "X":
+            del adata.layers[source.layer]
+
         # Add batch information to obs
         adata.obs["batch_id"] = sample_name
         adata.obs["sample_name"] = sample_name
@@ -642,6 +719,8 @@ def create_subsampled_adata(
     concatenated_adata = sc.concat(
         subsampled_adatas, axis=0, join="inner", index_unique="_", fill_value=0
     )
+    if source.layer != "X":
+        concatenated_adata.layers[source.layer] = concatenated_adata.X
 
     logger.info(
         f"Final concatenated adata: {concatenated_adata.n_obs} cells, {concatenated_adata.n_vars} genes"
@@ -1046,192 +1125,58 @@ class TrainingData:
         concatenated_adata: AnnData,
         hvg: list[str],
         source_h5ad_dict: Mapping[str, str | Path],
-    ) -> torch.Tensor:
+        output: torch.Tensor,
+    ) -> None:
         """Propagate training features across ordered H5AD slice boundaries."""
 
-        graph_data = load_ordered_section_graph_data(source_h5ad_dict, hvg, self.params)
-        training_row_for_source = np.full(graph_data.expression.shape[0], -1, dtype=np.int64)
+        graph_data = OrderedSectionGraphData(source_h5ad_dict, hvg, self.params)
+        training_row_for_source = np.full(len(graph_data.coords), -1, dtype=np.int64)
         sample_names = concatenated_adata.obs["sample_name"].astype(str).to_numpy()
+        if _SOURCE_OBS_INDEX_KEY not in concatenated_adata.obs:
+            raise RuntimeError(
+                "Training data is missing source-row provenance required for "
+                "ordered section-aware propagation"
+            )
+        original_rows = concatenated_adata.obs[_SOURCE_OBS_INDEX_KEY].to_numpy(dtype=np.int64)
         for section_ordinal, sample_name in enumerate(graph_data.sample_names):
             training_rows = np.flatnonzero(sample_names == sample_name)
-            batch_adata = concatenated_adata[training_rows]
-            source_start = graph_data.offsets[section_ordinal]
-            source_stop = graph_data.offsets[section_ordinal + 1]
-            source_rows = (
-                batch_adata.obs[_SOURCE_OBS_INDEX_KEY].to_numpy(dtype=np.int64)
-                if _SOURCE_OBS_INDEX_KEY in batch_adata.obs
-                else None
-            )
-            if source_rows is None:
-                raise RuntimeError(
-                    "Training data is missing source-row provenance required for "
-                    "ordered section-aware propagation"
-                )
-            source_rows = section_source(
+            source_rows = graph_data.offsets[section_ordinal] + section_source(
                 graph_data.sample_paths[section_ordinal], self.params
-            ).filtered_positions(source_rows)
-            if source_rows.size and (
-                source_rows.min() < 0 or source_rows.max() >= source_stop - source_start
-            ):
-                raise RuntimeError(
-                    f"Training rows for {sample_name!r} fall outside their source H5AD"
-                )
-            global_source_rows = source_start + source_rows
-            if np.any(training_row_for_source[global_source_rows] >= 0):
+            ).filtered_positions(original_rows[training_rows])
+            if np.unique(source_rows).size != source_rows.size:
                 raise RuntimeError("Sampled training rows contain duplicate source indices")
-            training_row_for_source[global_source_rows] = training_rows
+            training_row_for_source[source_rows] = training_rows
 
-        propagated_training = torch.empty(
-            (concatenated_adata.n_obs, len(hvg) * self.params.K),
-            dtype=torch.float32,
-        )
-        completed = np.zeros(concatenated_adata.n_obs, dtype=bool)
-        section_order = np.arange(len(graph_data.sample_names), dtype=np.int32)
-        chunks = iter_section_inference_chunks(
-            graph_data.coords,
-            graph_data.section_labels,
-            graph_mode="section_aware_3d",
-            target_focal_spots=self.params.inference_chunk_size,
-            propagation_depth=self.params.K,
-            section_order=section_order,
-        )
-        for chunk_number, chunk in enumerate(chunks, start=1):
-            selected_training_rows = training_row_for_source[chunk.focal_global_indices]
-            selected_mask = selected_training_rows >= 0
-            if not np.any(selected_mask):
-                continue
-
-            context = chunk.context_global_indices
-            context_sections = np.unique(graph_data.section_labels[context])
-            expression = torch.from_numpy(_dense_float32(graph_data.expression[context]))
-            propagated, graph = propagate_spatial_features(
-                expression=expression,
-                coords=graph_data.coords[context],
-                stable_ids=graph_data.stable_ids[context],
-                params=self.params,
-                gcov=self.gcov,
-                section_labels=graph_data.section_labels[context],
-                section_order=context_sections,
-            )
-            selected_source_rows = chunk.focal_global_indices[selected_mask]
-            selected_local_rows = np.searchsorted(context, selected_source_rows)
-            target_rows = selected_training_rows[selected_mask]
-            propagated_training[target_rows] = propagated[selected_local_rows]
-            completed[target_rows] = True
-            logger.info(
-                "Training graph chunk %d: %d sampled focal spots, %d full-density "
-                "context spots, %d directed edges",
-                chunk_number,
-                target_rows.size,
-                context.size,
-                graph.edges.shape[0],
-            )
-            del expression, propagated, graph
-
-        if not np.all(completed):
+        completed = 0
+        for source_rows, blocks in graph_data.propagate(training_row_for_source >= 0):
+            training_rows = training_row_for_source[source_rows]
+            for positions, _, propagated in blocks:
+                output[training_rows[positions]] = propagated
+                completed += len(positions)
+        if completed != concatenated_adata.n_obs:
             raise RuntimeError(
                 "Ordered section-aware graph propagation missed "
-                f"{int((~completed).sum())} sampled focal rows"
+                f"{concatenated_adata.n_obs - completed} sampled focal rows"
             )
-        return propagated_training
 
-    def _propagate_sampled_rows_on_full_section_graph(
+    def _propagate_sampled_rows(
         self,
         *,
         batch_adata: AnnData,
         hvg: list[str],
         source_path: str | Path,
-    ) -> torch.Tensor:
-        """Propagate sampled focal rows using their full-density source graph."""
+        output: torch.Tensor,
+        output_rows: np.ndarray,
+    ) -> int:
+        """Propagate sampled focal rows on their full-density source graph."""
 
-        source_adata = section_source(source_path, self.params).load(genes=hvg)
-        source_rows = self._source_rows(batch_adata, source_adata)
-
-        coords = np.asarray(source_adata.obsm[self.params.spatial_key])
-        stable_ids = source_adata.obs_names.to_numpy()
-        section_labels = _section_labels_for_graph(source_adata, self.params)
-        if section_labels is None:
-            raise RuntimeError("Section labels are required for full-density training propagation")
-
-        propagated_focal = torch.empty(
-            (source_rows.size, len(hvg) * self.params.K),
-            dtype=torch.float32,
-        )
-        source_to_focal = np.full(source_adata.n_obs, -1, dtype=np.int32)
-        source_to_focal[source_rows] = np.arange(source_rows.size, dtype=np.int32)
-        completed = np.zeros(source_rows.size, dtype=bool)
-
-        chunks = iter_section_inference_chunks(
-            coords,
-            section_labels,
-            graph_mode=self.params.graph_mode,
-            target_focal_spots=self.params.inference_chunk_size,
-            propagation_depth=self.params.K,
-        )
-        for chunk_number, chunk in enumerate(chunks, start=1):
-            focal_positions = source_to_focal[chunk.focal_global_indices]
-            selected_mask = focal_positions >= 0
-            if not np.any(selected_mask):
-                continue
-
-            selected_source_rows = chunk.focal_global_indices[selected_mask]
-            selected_positions = focal_positions[selected_mask].astype(np.int64, copy=False)
-            context = chunk.context_global_indices
-            expression = torch.from_numpy(_dense_float32(source_adata[context, hvg].X))
-            propagated, graph = propagate_spatial_features(
-                expression=expression,
-                coords=coords[context],
-                stable_ids=stable_ids[context],
-                params=self.params,
-                gcov=self.gcov,
-                section_labels=section_labels[context],
-            )
-            selected_local_rows = np.searchsorted(context, selected_source_rows)
-            if not np.array_equal(context[selected_local_rows], selected_source_rows):
-                raise RuntimeError("Sampled focal rows are missing from their graph context")
-            propagated_focal[selected_positions] = propagated[selected_local_rows]
-            completed[selected_positions] = True
-            logger.info(
-                "Training graph chunk %d: %d sampled focal spots, %d full-density "
-                "context spots, %d directed edges",
-                chunk_number,
-                selected_positions.size,
-                context.size,
-                graph.edges.shape[0],
-            )
-            del expression, propagated, graph
-
-        if not np.all(completed):
-            missing = int((~completed).sum())
-            raise RuntimeError(
-                f"Full-density graph propagation missed {missing} sampled focal rows"
-            )
-        return propagated_focal
-
-    def _propagate_sampled_rows_on_full_graph(
-        self,
-        *,
-        batch_adata: AnnData,
-        hvg: list[str],
-        source_path: str | Path,
-    ) -> tuple[torch.Tensor, int]:
-        """Propagate a non-section graph before selecting sampled focal rows."""
-
-        source_adata = section_source(source_path, self.params).load(genes=hvg)
-        source_rows = self._source_rows(batch_adata, source_adata)
-        expression = torch.from_numpy(_dense_float32(source_adata[:, hvg].X))
-        propagated, graph = propagate_spatial_features(
-            expression=expression,
-            coords=np.asarray(source_adata.obsm[self.params.spatial_key]),
-            stable_ids=source_adata.obs_names.to_numpy(),
-            params=self.params,
-            gcov=self.gcov,
-            section_labels=_section_labels_for_graph(source_adata, self.params),
-        )
-        selected = propagated[source_rows].clone()
-        edge_count = graph.edges.shape[0]
-        del expression, propagated, graph, source_adata
-        return selected, edge_count
+        section = section_source(source_path, self.params).load(genes=hvg)
+        source_rows = self._source_rows(batch_adata, section)
+        blocks, edge_count = _propagate_section(section, self.params, source_rows)
+        del section
+        for positions, _, propagated in blocks:
+            output[output_rows[positions]] = propagated
+        return edge_count
 
     def prepare(
         self,
@@ -1251,7 +1196,7 @@ class TrainingData:
         batch_labels = concatenated_adata.obs["batch_id"].astype(str).to_numpy()
 
         # Get expression array for HVG genes
-        expression_array = torch.Tensor(concatenated_adata[:, hvg].X.toarray())
+        expression_array = torch.from_numpy(_dense_float32(concatenated_adata[:, hvg].X))
         logger.info(f"Expression array shape: {expression_array.shape}")
 
         # Process each batch separately for GCN (since spatial graphs are sample-specific).
@@ -1265,15 +1210,15 @@ class TrainingData:
         if source_h5ad_dict is None:
             source_h5ad_dict = getattr(self.params, "sample_h5ad_dict", None)
         sample_items = list(source_h5ad_dict.items()) if source_h5ad_dict is not None else []
-        section_modes = {"sectionwise_2d", "section_aware_3d"}
         graph_mode = self.params.graph_mode.lower()
         if graph_mode == "section_aware_3d":
             if not sample_items:
                 raise RuntimeError("section_aware_3d requires an ordered H5AD file list")
-            expression_array_gcn = self._propagate_ordered_section_files(
+            self._propagate_ordered_section_files(
                 concatenated_adata=concatenated_adata,
                 hvg=hvg,
                 source_h5ad_dict=dict(sample_items),
+                output=expression_array_gcn,
             )
             self.graph_context_mode = _FULL_SOURCE_GRAPH_SAMPLED_FOCAL
         use_full_graph_context = bool(
@@ -1295,7 +1240,6 @@ class TrainingData:
             batch_mask = concatenated_adata.obs["batch_id"] == batch_id
             batch_adata = concatenated_adata[batch_mask]
             batch_indices = np.flatnonzero(batch_mask.to_numpy())
-            batch_expression = expression_array[batch_indices]
 
             logger.info(f"Processing batch {batch_id} with {batch_adata.n_obs} cells...")
 
@@ -1310,23 +1254,17 @@ class TrainingData:
                     raise RuntimeError(
                         f"Training batch {batch_id!r} does not match source sample {sample_name!r}"
                     )
-                if graph_mode in section_modes:
-                    batch_expression_gcn = self._propagate_sampled_rows_on_full_section_graph(
-                        batch_adata=batch_adata,
-                        hvg=hvg,
-                        source_path=source_path,
-                    )
-                    graph_description = "full-density section graph chunks"
-                else:
-                    batch_expression_gcn, edge_count = self._propagate_sampled_rows_on_full_graph(
-                        batch_adata=batch_adata,
-                        hvg=hvg,
-                        source_path=source_path,
-                    )
-                    graph_description = f"full-density graph with {edge_count} directed edges"
+                edge_count = self._propagate_sampled_rows(
+                    batch_adata=batch_adata,
+                    hvg=hvg,
+                    source_path=source_path,
+                    output=expression_array_gcn,
+                    output_rows=batch_indices,
+                )
+                graph_description = f"full-density graph with {edge_count} directed edges"
             else:
-                batch_expression_gcn, graph = propagate_spatial_features(
-                    expression=batch_expression,
+                expression_array_gcn[batch_indices], graph = propagate_spatial_features(
+                    expression=expression_array[batch_indices],
                     coords=np.asarray(batch_adata.obsm[self.params.spatial_key]),
                     stable_ids=batch_adata.obs_names.to_numpy(),
                     params=self.params,
@@ -1334,7 +1272,6 @@ class TrainingData:
                     section_labels=_section_labels_for_graph(batch_adata, self.params),
                 )
                 graph_description = f"{graph.edges.shape[0]} directed edges"
-            expression_array_gcn[batch_indices] = batch_expression_gcn
 
             logger.info(
                 "Graph features for %s used %s for %d sampled focal cells.",
@@ -1389,7 +1326,6 @@ class InferenceData:
         batch_label_encoder: LabelEncoder,
     ):
         self.params = params
-        self.gcov = GCN(self.params.K)
         self.hvg = hvg
         self.batch_size = batch_size
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -1410,202 +1346,60 @@ class InferenceData:
                 f"Inference batch {batch_label!r} was not present during training"
             ) from error
 
-    def _infer_tensor_rows(
-        self,
-        expression_gcn: torch.Tensor,
-        expression: torch.Tensor,
-        batch_code: int | np.ndarray,
-        row_indices: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Run only bounded model batches for the selected tensor rows."""
+    def _encode_rows(self, batch_codes: np.ndarray, blocks) -> tuple[np.ndarray, np.ndarray]:
+        """Encode propagated row blocks into cell and niche embeddings.
 
-        if row_indices is None:
-            row_indices = np.arange(expression.size(0), dtype=np.int64)
-        else:
-            row_indices = np.asarray(row_indices, dtype=np.int64)
+        Posterior noise is drawn in row order first, so results do not depend on
+        the order in which the blocks deliver the rows.
+        """
 
-        emb_cell = np.empty((row_indices.size, self.params.embedding_size), dtype=np.float32)
+        n_rows = len(batch_codes)
+        emb_cell = np.empty((n_rows, self.params.embedding_size), dtype=np.float32)
         emb_niche = np.empty_like(emb_cell)
         self.model.eval()
         with torch.inference_mode():
-            for output_start in range(0, row_indices.size, 512):
-                output_stop = min(output_start + 512, row_indices.size)
-                batch_rows = torch.from_numpy(row_indices[output_start:output_stop])
-                expression_gcn_focal = expression_gcn[batch_rows].to(self.device)
-                expression_focal = expression[batch_rows].to(self.device)
-                if np.isscalar(batch_code):
-                    batch_indices_focal = torch.full(
-                        (batch_rows.numel(),),
-                        int(batch_code),
-                        dtype=torch.long,
-                        device=self.device,
+            noise = self.model.sample_noise(n_rows, _INFERENCE_BATCH_ROWS)
+            for positions, expression, propagated in blocks:
+                for start in range(0, len(positions), _INFERENCE_BATCH_ROWS):
+                    batch = slice(start, start + _INFERENCE_BATCH_ROWS)
+                    rows = positions[batch]
+                    cell, niche = self.model.encode(
+                        [expression[batch].to(self.device), propagated[batch].to(self.device)],
+                        torch.from_numpy(batch_codes[rows]).to(self.device),
+                        noise=None if noise is None else [values[rows] for values in noise],
                     )
-                else:
-                    batch_codes = np.asarray(batch_code, dtype=np.int64)
-                    if batch_codes.shape != (expression.size(0),):
-                        raise ValueError("Per-row batch codes must align with the expression rows")
-                    batch_indices_focal = torch.from_numpy(
-                        batch_codes[row_indices[output_start:output_stop]]
-                    ).to(self.device)
-                mu_focal = self.model.encode(
-                    [expression_focal, expression_gcn_focal], batch_indices_focal
-                )
-                emb_cell[output_start:output_stop] = mu_focal[0].cpu().numpy()
-                emb_niche[output_start:output_stop] = mu_focal[1].cpu().numpy()
-
+                    emb_cell[rows] = cell.cpu().numpy()
+                    emb_niche[rows] = niche.cpu().numpy()
         return emb_cell, emb_niche
 
-    def infer_embedding_sections(
-        self,
-        sample_h5ad_dict: Mapping[str, str | Path],
-    ) -> Iterator[tuple[str, AnnData]]:
-        """Infer one ordered 3D graph across files and yield one output per file."""
+    def iter_embeddings(
+        self, sample_h5ad_dict: Mapping[str, str | Path]
+    ) -> Iterator[tuple[str, np.ndarray, np.ndarray]]:
+        """Yield ``(sample name, cell embedding, niche embedding)`` in input order."""
 
-        if self.params.graph_mode.lower() != "section_aware_3d":
-            raise ValueError("infer_embedding_sections is only defined for section_aware_3d")
-        graph_data = load_ordered_section_graph_data(sample_h5ad_dict, self.hvg, self.params)
-        n_obs = graph_data.expression.shape[0]
-        emb_cell = np.empty((n_obs, self.params.embedding_size), dtype=np.float32)
+        codes = [self._encode_batch_label(name) for name in sample_h5ad_dict]
+        if self.params.graph_mode.lower() == "section_aware_3d":
+            yield from self._ordered_section_embeddings(sample_h5ad_dict, np.asarray(codes))
+            return
+        for (sample_name, source_path), code in zip(sample_h5ad_dict.items(), codes, strict=True):
+            logger.info(f"Infering cell embeddings for {sample_name}...")
+            section = section_source(source_path, self.params).load(genes=self.hvg)
+            n_obs = section.n_obs
+            blocks, edge_count = _propagate_section(section, self.params, np.arange(n_obs))
+            del section
+            logger.info(f"Graph for {sample_name} has {edge_count} directed edges, {n_obs} cells.")
+            yield sample_name, *self._encode_rows(np.full(n_obs, code), blocks)
+
+    def _ordered_section_embeddings(self, sample_h5ad_dict, section_codes):
+        """Infer one ordered 3D graph across files."""
+
+        graph_data = OrderedSectionGraphData(sample_h5ad_dict, self.hvg, self.params)
+        batch_codes = section_codes[graph_data.section_labels]
+        emb_cell = np.empty((len(batch_codes), self.params.embedding_size), dtype=np.float32)
         emb_niche = np.empty_like(emb_cell)
-        section_batch_codes = np.asarray(
-            [self._encode_batch_label(name) for name in graph_data.sample_names],
-            dtype=np.int64,
-        )
-        batch_codes = section_batch_codes[graph_data.section_labels]
-        section_order = np.arange(len(graph_data.sample_names), dtype=np.int32)
-        chunks = iter_section_inference_chunks(
-            graph_data.coords,
-            graph_data.section_labels,
-            graph_mode="section_aware_3d",
-            target_focal_spots=self.params.inference_chunk_size,
-            propagation_depth=self.params.K,
-            section_order=section_order,
-        )
-        for chunk_number, chunk in enumerate(chunks, start=1):
-            context = chunk.context_global_indices
-            context_sections = np.unique(graph_data.section_labels[context])
-            expression = torch.from_numpy(_dense_float32(graph_data.expression[context]))
-            propagated, graph = propagate_spatial_features(
-                expression=expression,
-                coords=graph_data.coords[context],
-                stable_ids=graph_data.stable_ids[context],
-                params=self.params,
-                gcov=self.gcov,
-                section_labels=graph_data.section_labels[context],
-                section_order=context_sections,
-            )
-            chunk_cell, chunk_niche = self._infer_tensor_rows(
-                propagated,
-                expression,
-                batch_codes[context],
-                chunk.focal_local_indices,
-            )
-            emb_cell[chunk.focal_global_indices] = chunk_cell
-            emb_niche[chunk.focal_global_indices] = chunk_niche
-            logger.info(
-                "Inference chunk %d: %d focal spots, %d context spots, %d directed edges",
-                chunk_number,
-                chunk.focal_global_indices.size,
-                context.size,
-                graph.edges.shape[0],
-            )
-            del expression, propagated, graph, chunk_cell, chunk_niche
-
-        for section_ordinal, (sample_name, source_path) in enumerate(
-            zip(graph_data.sample_names, graph_data.sample_paths, strict=True)
+        for rows, blocks in graph_data.propagate():
+            emb_cell[rows], emb_niche[rows] = self._encode_rows(batch_codes[rows], blocks)
+        for sample_name, start, stop in zip(
+            graph_data.sample_names, graph_data.offsets[:-1], graph_data.offsets[1:], strict=True
         ):
-            start = graph_data.offsets[section_ordinal]
-            stop = graph_data.offsets[section_ordinal + 1]
-            adata = section_source(source_path, self.params).load(all_obsm=True)
-            adata.obsm[self.params.latent_representation_cell] = emb_cell[start:stop]
-            adata.obsm[self.params.latent_representation_niche] = emb_niche[start:stop]
-            yield sample_name, adata
-
-    def infer_embedding_single(self, batch_label, st_file) -> AnnData:
-        st_name = (Path(st_file).name).split(".h5ad")[0]
-        logger.info(f"Infering cell embeddings for {st_name}...")
-        batch_code = self._encode_batch_label(batch_label)
-
-        # Load the ST data
-        adata = section_source(st_file, self.params).load(all_obsm=True)
-
-        coords = np.asarray(adata.obsm[self.params.spatial_key])
-        stable_ids = adata.obs_names.to_numpy()
-        section_labels = _section_labels_for_graph(adata, self.params)
-        section_modes = {"sectionwise_2d", "section_aware_3d"}
-
-        if self.params.graph_mode.lower() in section_modes:
-            if section_labels is None:
-                raise RuntimeError("Section labels are required for chunked graph inference")
-            emb_cell = np.empty((adata.n_obs, self.params.embedding_size), dtype=np.float32)
-            emb_niche = np.empty_like(emb_cell)
-            graph_edge_count = 0
-            chunks = iter_section_inference_chunks(
-                coords,
-                section_labels,
-                graph_mode=self.params.graph_mode,
-                target_focal_spots=self.params.inference_chunk_size,
-                propagation_depth=self.params.K,
-            )
-            for chunk_number, chunk in enumerate(chunks, start=1):
-                context = chunk.context_global_indices
-                expression_array = torch.from_numpy(_dense_float32(adata[context, self.hvg].X))
-                expression_array_gcn, graph = propagate_spatial_features(
-                    expression=expression_array,
-                    coords=coords[context],
-                    stable_ids=stable_ids[context],
-                    params=self.params,
-                    gcov=self.gcov,
-                    section_labels=section_labels[context],
-                )
-                chunk_cell, chunk_niche = self._infer_tensor_rows(
-                    expression_array_gcn,
-                    expression_array,
-                    batch_code,
-                    chunk.focal_local_indices,
-                )
-                emb_cell[chunk.focal_global_indices] = chunk_cell
-                emb_niche[chunk.focal_global_indices] = chunk_niche
-                graph_edge_count += graph.edges.shape[0]
-                logger.info(
-                    "Inference chunk %d: %d focal spots, %d context spots, %d directed edges",
-                    chunk_number,
-                    chunk.focal_global_indices.size,
-                    context.size,
-                    graph.edges.shape[0],
-                )
-                del expression_array, expression_array_gcn, graph, chunk_cell, chunk_niche
-
-            logger.info(
-                "Processed %d spots for %s using section-aligned graph chunks "
-                "(%d chunk-local directed edges including halos).",
-                adata.n_obs,
-                st_name,
-                graph_edge_count,
-            )
-        else:
-            expression_array = torch.from_numpy(_dense_float32(adata[:, self.hvg].X))
-            expression_array_gcn, graph = propagate_spatial_features(
-                expression=expression_array,
-                coords=coords,
-                stable_ids=stable_ids,
-                params=self.params,
-                gcov=self.gcov,
-                section_labels=section_labels,
-            )
-            logger.info(
-                f"Graph for {st_name} has {graph.edges.shape[0]} directed edges, "
-                f"{adata.n_obs} cells."
-            )
-            emb_cell, emb_niche = self._infer_tensor_rows(
-                expression_array_gcn, expression_array, batch_code
-            )
-
-        # if self.label_name is not None:
-        #     class_prob = pd.DataFrame(softmax(class_prob,axis=1), columns=self.label_name,index=adata.obs_names)
-        #     adata.obsm["class_prob"] = class_prob
-
-        adata.obsm[self.params.latent_representation_cell] = emb_cell
-        adata.obsm[self.params.latent_representation_niche] = emb_niche
-
-        return adata
+            yield sample_name, emb_cell[start:stop], emb_niche[start:stop]

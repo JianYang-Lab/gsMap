@@ -813,12 +813,17 @@ def _gwas_filter(config, n, chisq, n_max, lambda_gc, *, matched):
 
 @dataclass(frozen=True)
 class SharedGWASReference:
-    """Common numeric reference for GWAS with the same unique ordered SNP axis."""
+    """Common numeric reference for GWAS with the same unique ordered SNP axis.
+
+    ``matrix_rows`` maps this axis to the SNP-gene matrix when the matrix has
+    further SNPs or another order; it is None when both are identical.
+    """
 
     snps: pa.Array
     baseline: np.ndarray
     baseline_sum: np.ndarray
     weights: np.ndarray
+    matrix_rows: np.ndarray | None
     cache: GWASCache | None
 
     @classmethod
@@ -830,20 +835,28 @@ class SharedGWASReference:
             or baseline.index.inferred_type != "string"
             or len(baseline) > np.iinfo(np.int32).max
             or not baseline.index.equals(weights.index)
-            or not baseline.index.equals(matrix_index)
+            or not matrix_index.is_unique
             or baseline.shape[1] != 2
         ):
             return None
+        matrix_rows = None
+        if not baseline.index.equals(matrix_index):
+            matrix_rows = matrix_index.get_indexer(baseline.index)
+            if np.any(matrix_rows < 0):
+                return None
+            matrix_rows = matrix_rows.astype(np.int32)
         snps = pa.array(baseline.index, type=pa.string())
         return cls(
             snps,
             baseline.to_numpy(dtype=np.float32),
             baseline.sum(axis=1).to_numpy(dtype=np.float32),
             weights.LD_weights.to_numpy(dtype=np.float32),
+            matrix_rows,
             GWASCache(cache_dir, snps) if cache_dir is not None else None,
         )
 
     def prepare(self, config, name, path):
+        """Return a trait's own arrays; its annotations stay in this reference."""
         logger.info("Preparing data for %s...", name)
         if self.cache is not None:
             data = self.cache.read(path)
@@ -854,18 +867,16 @@ class SharedGWASReference:
             return None
         chisq = data.z**2
         keep = _gwas_filter(config, data.n, chisq, data.n_max, data.lambda_gc, matched=True)
-        rows = data.positions[keep]
+        rows = data.positions[keep].astype(np.int32)
         if len(rows) < 200000:
             logger.warning("WARNING: Only %d common SNPs", len(rows))
         n = data.n[keep]
         return dict(
-            baseline_ld=self.baseline[rows],
-            baseline_ld_sum=self.baseline_sum[rows],
-            w_ld=self.weights[rows],
             chisq=chisq[keep],
             N=n,
             Nbar=n.mean() if len(n) else np.float32(np.nan),
-            snp_positions=rows,
+            reference_rows=rows,
+            snp_positions=rows if self.matrix_rows is None else self.matrix_rows[rows],
         )
 
 

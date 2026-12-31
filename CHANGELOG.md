@@ -5,6 +5,30 @@ Release notes on GitHub are generated from the section that matches each version
 
 <!-- release-notes-start -->
 
+## Unreleased
+
+### Performance
+
+- `find-latent` streams expression and graph features by section instead of
+  holding dense copies. Peak memory for the E16.5 E1S1 section falls from
+  16.2 to 2.8 GiB and the step takes about half the time on CPU. Results are
+  identical when PyTorch runs deterministically.
+- `latent-to-gene` reads expression in blocks, keeps one copy of the neighbor
+  matrices and plans rank windows without a dense cell index. CPU marker
+  scoring of matched 3D sections avoids a slow compiled path and is several
+  times faster. Ranks and marker scores are unchanged.
+- Shared spatial LDSC reads GWAS files in blocks and keeps one copy of the
+  reference annotations for all traits. This now also applies when the
+  SNP-gene matrix has more SNPs than the LD weights, which halves GWAS
+  preparation time for many traits. Results are unchanged.
+- The report no longer copies the complete trait table to build its metadata.
+
+### Changes
+
+- Remove the `legacy_bug` and `legacy_symmetric` values of `--graph-mode`.
+  They reproduced an earlier graph defect for comparison only. Use the
+  default `symmetric_knn`.
+
 ## 2.0.0b4
 
 - Build custom LD matrices with the standard installation. gsMap now uses

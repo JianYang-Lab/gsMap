@@ -14,9 +14,12 @@ def validate_expression_values(values, *, allow_negative=False):
         raise ValueError("Expression QC requires finite, nonnegative expression values")
 
 
-def canonical_expression_block(matrix, *, allow_negative=False):
-    """Canonicalize finite expression without counting sparse storage entries."""
-    block = sp.csr_matrix(matrix, copy=True)
+def canonical_expression_block(matrix, *, allow_negative=False, copy=True):
+    """Canonicalize finite expression without counting sparse storage entries.
+
+    ``copy=False`` may modify a matrix that the caller owns.
+    """
+    block = sp.csr_matrix(matrix, copy=copy)
     validate_expression_values(block.data, allow_negative=allow_negative)
     block.sum_duplicates()
     block.eliminate_zeros()

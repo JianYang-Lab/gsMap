@@ -13,6 +13,7 @@ from functools import partial
 from pathlib import Path
 
 import anndata as ad
+import h5py
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -53,6 +54,7 @@ from .rank_layout import load_rank_rows
 from .row_ordering_jax import optimize_row_order_jax, optimize_spatial_row_order
 from .window_cache import (
     AdjacentRankWindowIndex,
+    OrderedRows,
     RankWindow,
     RankWindowMapping,
     independent_rank_window_mapping,
@@ -70,6 +72,7 @@ _RANK_WINDOW_UPDATE_BUCKET_ROWS = 4096
 _MAX_SINGLE_WINDOW_PADDING_BYTES = 32 * _MIB
 _MAX_FLAT_GPU_PADDING_BYTES = 128 * _MIB
 _MIN_V100_STREAM_CELLS = 32_768
+_EMBEDDING_BLOCK_ROWS = 65_536
 _TARGET_CACHED_BATCH_BYTES = 128 * _MIB
 _TARGET_A100_CACHED_BATCH_BYTES = 512 * _MIB
 _TARGET_V100_HIERARCHICAL_BYTES = 320 * _MIB
@@ -157,6 +160,28 @@ def normalize_float16_rows(embedding: np.ndarray, source: np.ndarray) -> np.ndar
     return normalized
 
 
+def _normalized_embedding(source: np.ndarray, *, half_precision_norm: bool) -> np.ndarray:
+    """L2-normalize rows into one float16 matrix that JAX can use without a copy on CPU."""
+    result = _aligned_empty(source.shape, np.float16)
+    for start in range(0, len(source), _EMBEDDING_BLOCK_ROWS):
+        block = np.asarray(source[start : start + _EMBEDDING_BLOCK_ROWS])
+        if half_precision_norm:
+            block = normalize_float16_rows(block.astype(np.float16), block)
+        else:
+            block = block / (np.linalg.norm(block, axis=1, keepdims=True) + 1e-8)
+        result[start : start + len(block)] = block
+    return result
+
+
+def _aligned_empty(shape: tuple[int, ...], dtype) -> np.ndarray:
+    """Allocate a 64-byte aligned array, which XLA borrows on CPU instead of copying."""
+    dtype = np.dtype(dtype)
+    size = int(np.prod(shape)) * dtype.itemsize
+    storage = np.empty(size + 63, dtype=np.uint8)
+    offset = -storage.ctypes.data % 64
+    return storage[offset : offset + size].view(dtype).reshape(shape)
+
+
 def assign_rows_without_overflow(stored: np.ndarray, rows, values: np.ndarray) -> np.ndarray:
     """Assign ``values`` to ``stored[rows]``, widening the integer dtype if they do not fit.
 
@@ -217,7 +242,6 @@ class PreparedRankWindow:
     host_ranks: np.ndarray | None
     update_slots: np.ndarray
     bucket_rows: int
-    weights: np.ndarray
     remap_seconds: float
     read_seconds: float
     read_bytes: int
@@ -557,26 +581,34 @@ def _pool_table_scores(offsets, sums, table):
     return _average_slice_scores(scores, sums)
 
 
-@partial(jit, static_argnums=(4,))
 def _score_from_table(cache, indices, weights, minima, shape, global_mean, cutoffs, table):
-    """Submit reduction and pooling together without a Python round trip."""
+    """Reduce every (cell, section) neighborhood, then pool the sections.
+
+    Keep these as two XLA programs. Fused into one, XLA on CPU repeats the
+    reduction for every pooled section and is 10-20 times slower for 2-8 sections.
+    """
     if shape[1] == 1:
-        # A flat neighborhood has no cross-section pooling or missing-slice
-        # averaging. Keep its original positive-weight and NaN semantics.
-        means, sums, count, n = _stream_slice_totals(
-            cache, indices, weights, minima, shape, flat=True
-        )
-        delta = (means[:, 0] - global_mean) * _LOG_RANK_SCALE + 1
-        scores = jnp.take(table, delta.astype(jnp.int32), mode="clip")
-        scores = jnp.where(jnp.isnan(delta), jnp.nan, scores)
-        keep = (sums[:, 0] > 0) & (count[:, 0] >= cutoffs[n[:, 0, 0]])
-        return jnp.where(keep, jnp.minimum(scores, _FLOAT16_MARKER_SCORE_MAX), 0).astype(
-            jnp.float16
+        return _flat_score_from_table(
+            cache, indices, weights, minima, shape, global_mean, cutoffs, table
         )
     offsets, sums = _slice_score_offsets(
         cache, indices, weights, minima, shape, global_mean, cutoffs
     )
     return _pool_table_scores(offsets, sums, table)
+
+
+@partial(jit, static_argnums=(4,))
+def _flat_score_from_table(cache, indices, weights, minima, shape, global_mean, cutoffs, table):
+    """Score one neighborhood per cell, without cross-section pooling.
+
+    Its original positive-weight and NaN semantics differ from missing-section averaging.
+    """
+    means, sums, count, n = _stream_slice_totals(cache, indices, weights, minima, shape, flat=True)
+    delta = (means[:, 0] - global_mean) * _LOG_RANK_SCALE + 1
+    scores = jnp.take(table, delta.astype(jnp.int32), mode="clip")
+    scores = jnp.where(jnp.isnan(delta), jnp.nan, scores)
+    keep = (sums[:, 0] > 0) & (count[:, 0] >= cutoffs[n[:, 0, 0]])
+    return jnp.where(keep, jnp.minimum(scores, _FLOAT16_MARKER_SCORE_MAX), 0).astype(jnp.float16)
 
 
 @partial(jit, static_argnums=(3, 4, 5, 8, 10, 11))
@@ -852,25 +884,17 @@ class MarkerScoreCalculator:
             if self.config.latent_representation_niche in adata.obsm:
                 emb_niche = adata.obsm[self.config.latent_representation_niche]
 
-        # Load cell embeddings for all dataset types
-        emb_indv = adata.obsm[self.config.latent_representation_cell].astype(np.float16)
-
         # If the niche embedding is omitted, a normalized constant vector makes
         # niche cosine similarity neutral without a separate execution path.
         if emb_niche is None:
             logger.info("No niche embeddings found. Using dummy embeddings (all ones).")
-            emb_niche = np.ones((emb_indv.shape[0], 1), dtype=np.float32)
+            emb_niche = np.ones((adata.n_obs, 1), dtype=np.float32)
 
-        # Normalize embeddings
+        # The neighbor search computes in float16; a float32 copy would only use memory.
         logger.info("Normalizing embeddings...")
-
-        # L2 normalize niche embeddings (always exists now)
-        emb_niche_norm = np.linalg.norm(emb_niche, axis=1, keepdims=True)
-        emb_niche = emb_niche / (emb_niche_norm + 1e-8)
-
-        # L2 normalize individual embeddings
-        emb_indv = normalize_float16_rows(
-            emb_indv, adata.obsm[self.config.latent_representation_cell]
+        emb_niche = _normalized_embedding(emb_niche, half_precision_norm=False)
+        emb_indv = _normalized_embedding(
+            adata.obsm[self.config.latent_representation_cell], half_precision_norm=True
         )
 
         return coords, emb_niche, emb_indv, slice_ids
@@ -1024,8 +1048,8 @@ class MarkerScoreCalculator:
     def _calculate_marker_scores_with_rank_cache(
         self,
         cell_type: str,
-        neighbor_indices: np.ndarray,
-        neighbor_weights: np.ndarray,
+        neighbor_indices: np.ndarray | OrderedRows,
+        neighbor_weights: np.ndarray | OrderedRows,
         output_rows: slice | np.ndarray,
     ) -> None:
         """Process every cell type through one bounded rank-cache engine.
@@ -1102,13 +1126,8 @@ class MarkerScoreCalculator:
         if retain_adjacent and not prefetch and jax.default_backend() == "cpu":
             # XLA can borrow a 64-byte aligned array. Keep a single cache and
             # use a small, private staging block only for noncontiguous slots.
-            storage = np.zeros(cache_rows * row_bytes + 63, dtype=np.uint8)
-            offset = -storage.ctypes.data % 64
-            cpu_slots = (
-                storage[offset : offset + cache_rows * row_bytes]
-                .view(self.rank_dtype)
-                .reshape(cache_rows, -1)
-            )
+            cpu_slots = _aligned_empty((cache_rows, self.rank_shape[1]), self.rank_dtype)
+            cpu_slots[:] = 0
         elif multi_window:
             device_cache = jnp.zeros(
                 (cache_rows, self.rank_shape[1]),
@@ -1179,17 +1198,18 @@ class MarkerScoreCalculator:
             read_executor: ThreadPoolExecutor,
         ) -> PreparedRankWindow:
             remap_started = time.perf_counter()
-            block_neighbors = neighbor_indices[bounds.start : bounds.end]
             mapping = (
-                rank_index.map_window(block_neighbors)
+                rank_index.map_window(neighbor_indices, bounds.start, bounds.end)
                 if rank_index is not None
-                else independent_rank_window_mapping(block_neighbors)
+                else independent_rank_window_mapping(
+                    neighbor_indices, self.rank_shape[0], bounds.start, bounds.end
+                )
             )
             remap_seconds = time.perf_counter() - remap_started
-            if mapping.unique_rows.size != bounds.unique_rows:
+            if mapping.unique_rows != bounds.unique_rows:
                 raise RuntimeError(
                     f"Rank-window planner/remapper disagreement in window {window_index}: "
-                    f"{bounds.unique_rows} != {mapping.unique_rows.size}"
+                    f"{bounds.unique_rows} != {mapping.unique_rows}"
                 )
 
             new_rows = int(mapping.rows_to_read.size)
@@ -1207,7 +1227,7 @@ class MarkerScoreCalculator:
                 )
             host_ranks = cpu_slots
             if host_ranks is None and bucket_rows:
-                host_ranks = np.empty((bucket_rows, self.rank_shape[1]), dtype=self.rank_dtype)
+                host_ranks = _aligned_empty((bucket_rows, self.rank_shape[1]), self.rank_dtype)
             read_started = time.perf_counter()
             chunks = plan_row_read_tasks(
                 mapping.rows_to_read,
@@ -1262,7 +1282,6 @@ class MarkerScoreCalculator:
                 host_ranks=host_ranks,
                 update_slots=update_slots,
                 bucket_rows=bucket_rows,
-                weights=np.asarray(neighbor_weights[bounds.start : bounds.end]),
                 remap_seconds=remap_seconds,
                 read_seconds=read_seconds,
                 read_bytes=read_bytes,
@@ -1300,10 +1319,12 @@ class MarkerScoreCalculator:
             end: int,
         ) -> tuple[np.ndarray, np.ndarray, slice | np.ndarray, int]:
             actual_size = end - start
-            local_neighbors = prepared.mapping.local_neighbor_indices[start:end]
-            weights = prepared.weights[start:end]
             relative_start = prepared.bounds.start + start
             relative_end = prepared.bounds.start + end
+            local_neighbors = prepared.mapping.slot_of_row[
+                neighbor_indices[relative_start:relative_end]
+            ]
+            weights = neighbor_weights[relative_start:relative_end]
             if isinstance(output_rows, slice):
                 marker_start = output_start + relative_start
                 output_indices: slice | np.ndarray = slice(
@@ -1342,7 +1363,7 @@ class MarkerScoreCalculator:
                 and self.cross_slice_strategy is None
                 and self.n_slices == 1
                 and neighbor_indices.shape[1] == self.num_homogeneous_per_slice <= 32
-                and cache_for_window.dtype == prepared.weights.dtype == np.float16
+                and cache_for_window.dtype == neighbor_weights.dtype == np.float16
                 and (
                     getattr(self, "_score_table", None) is not None
                     or focal_cells * cache_for_window.shape[1] >= 32_000_000
@@ -1364,7 +1385,7 @@ class MarkerScoreCalculator:
             if (
                 stream_neighbors
                 and rank_minima is not None
-                and cache_for_window.dtype == prepared.weights.dtype == np.float16
+                and cache_for_window.dtype == neighbor_weights.dtype == np.float16
                 and self.num_homogeneous_per_slice <= 32
             ):
                 table = getattr(self, "_score_table", None)
@@ -1526,7 +1547,7 @@ class MarkerScoreCalculator:
                                 else None
                             )
                             compute_window(current, compute_executor, progress, task)
-                            total_unique_rows += current.mapping.unique_rows.size
+                            total_unique_rows += current.mapping.unique_rows
                             total_new_rows += current.mapping.rows_to_read.size
                             total_retained_rows += current.mapping.retained_rows
                             total_read_seconds += current.read_seconds
@@ -1543,7 +1564,7 @@ class MarkerScoreCalculator:
                             # scores. End the borrow before mutating slots.
                             device_cache.delete()
                             device_cache = None
-                        total_unique_rows += current.mapping.unique_rows.size
+                        total_unique_rows += current.mapping.unique_rows
                         total_new_rows += current.mapping.rows_to_read.size
                         total_retained_rows += current.mapping.retained_rows
                         total_read_seconds += current.read_seconds
@@ -1596,8 +1617,12 @@ class MarkerScoreCalculator:
         slice_ids: np.ndarray | None,
         rank_shape: tuple[int, int],
         high_quality_mask: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        """Return rank indices, cell weights and source rows in processing order."""
+    ) -> tuple[OrderedRows, OrderedRows, np.ndarray] | None:
+        """Return rank indices, cell weights and source rows in processing order.
+
+        The neighbor matrices stay in ``adata`` only; the returned views read them
+        in processing order.
+        """
         # Get cells of this type, excluding NaN values
         if annotation_key is None:
             cell_mask = np.ones(adata.n_obs, dtype=bool)
@@ -1644,9 +1669,7 @@ class MarkerScoreCalculator:
                 f"allowed=[-1, {max_valid_idx}]"
             )
 
-        # Store once in observation order before rearranging the much larger
-        # neighbor matrices for rank reads. The niche scores aren't needed
-        # after this point. Keep -1 in diagnostics, never in rank indices.
+        # Missing neighbors stay -1 in the saved matrices, never in rank indices.
         missing_count = 0
         if min_neighbor_idx < 0:
             block_rows = max(1, (1 << 20) // neighbor_indices.shape[1])
@@ -1667,22 +1690,25 @@ class MarkerScoreCalculator:
             cell_indices_sorted=cell_indices,
             has_real_niche_embedding=self.config.latent_representation_niche is not None,
         )
-        del niche_sims
+        # From here on the matrices are read from adata, the only copy.
+        del neighbor_indices, cell_sims, niche_sims
         few_neighbors = np.count_nonzero(counts <= 5)
         if few_neighbors:
             logger.warning(
                 f"Cell type {cell_type}: {few_neighbors} cells can't find enough homogeneous neighbors"
             )
-
         if missing_count:
-            # The builder owns this array; AnnData received a copy above.
             # The replacement has zero weight, so it only makes rank access safe.
-            for start in range(0, n_cells, block_rows):
-                block = slice(start, start + block_rows)
-                indices = neighbor_indices[block]
-                np.copyto(indices, cell_indices[block, None], where=indices < 0)
             logger.info(
-                f"Replaced {missing_count} zero-weight missing-neighbor slots with focal rank rows"
+                f"Reading {missing_count} zero-weight missing-neighbor slots as focal rank rows"
+            )
+
+        def in_order(rows, row_map=None):
+            return (
+                OrderedRows(
+                    adata.obsm["gsMap_homo_indices"], rows, missing_as_self=True, row_map=row_map
+                ),
+                OrderedRows(adata.obsm["gsMap_homo_cell_sims"], rows),
             )
 
         # Spatial locality gives better rank-row reuse than the sequential
@@ -1701,13 +1727,17 @@ class MarkerScoreCalculator:
             )
         else:
             logger.info("Optimizing non-spatial row order for cache efficiency...")
+            neighbor_indices, cell_sims = in_order(cell_indices)
             row_order = optimize_row_order_jax(
-                neighbor_indices=neighbor_indices[:, : self.config.homogeneous_neighbors],
+                neighbor_indices=neighbor_indices[:][:, : self.config.homogeneous_neighbors],
                 cell_indices=cell_indices,
-                neighbor_weights=cell_sims[:, : self.config.homogeneous_neighbors],
+                neighbor_weights=cell_sims[:][:, : self.config.homogeneous_neighbors],
             )
 
-        return neighbor_indices[row_order], cell_sims[row_order], cell_indices[row_order]
+        # Only the rank reader needs physical addresses. Saved neighbors and
+        # marker-row metadata always refer to the original observations.
+        rows = cell_indices[row_order]
+        return *in_order(rows, getattr(self, "_rank_rows", None)), rows
 
     def _save_homogeneous_data_to_adata(
         self,
@@ -1719,55 +1749,45 @@ class MarkerScoreCalculator:
         has_real_niche_embedding: bool,
     ) -> np.ndarray:
         """Write neighbors to the supplied observation rows and return their valid counts."""
-        # Initialize obsm matrices if they don't exist
-        if "gsMap_homo_indices" not in adata.obsm.keys() or (
-            adata.obsm["gsMap_homo_indices"].shape[1] != neighbor_indices.shape[1]
-        ):
-            adata.obsm["gsMap_homo_indices"] = np.full(
-                (adata.n_obs, neighbor_indices.shape[1]),
-                -1,
-                dtype=neighbor_indices.dtype,
-            )
-        if "gsMap_homo_cell_sims" not in adata.obsm.keys() or (
-            adata.obsm["gsMap_homo_cell_sims"].shape[1] != neighbor_indices.shape[1]
-        ):
-            adata.obsm["gsMap_homo_cell_sims"] = np.zeros(
-                (adata.n_obs, cell_sims.shape[1]), dtype=cell_sims.dtype
-            )
-
-        # Store the neighbor indices and cell_sims for this cell type
-        adata.obsm["gsMap_homo_indices"] = assign_rows_without_overflow(
-            adata.obsm["gsMap_homo_indices"], cell_indices_sorted, neighbor_indices
-        )
-        adata.obsm["gsMap_homo_cell_sims"][cell_indices_sorted] = cell_sims
-
+        matrices = {
+            "gsMap_homo_indices": (neighbor_indices, -1),
+            "gsMap_homo_cell_sims": (cell_sims, 0),
+        }
         # Only store niche_sims if niche embedding was provided (not dummy)
         if has_real_niche_embedding and niche_sims is not None:
-            if "gsMap_homo_niche_sims" not in adata.obsm.keys() or (
-                adata.obsm["gsMap_homo_niche_sims"].shape[1] != neighbor_indices.shape[1]
-            ):
-                adata.obsm["gsMap_homo_niche_sims"] = np.zeros(
-                    (adata.n_obs, niche_sims.shape[1]), dtype=niche_sims.dtype
-                )
-            adata.obsm["gsMap_homo_niche_sims"][cell_indices_sorted] = niche_sims
-
-        # Initialize obs columns if they don't exist
-        if "gsMap_homo_neighbor_count" not in adata.obs.columns:
-            adata.obs["gsMap_homo_neighbor_count"] = 0
-        if "gsMap_homo_cell_sims_median" not in adata.obs.columns:
-            adata.obs["gsMap_homo_cell_sims_median"] = np.nan
-        if has_real_niche_embedding and "gsMap_homo_niche_sims_median" not in adata.obs.columns:
-            adata.obs["gsMap_homo_niche_sims_median"] = np.nan
+            matrices["gsMap_homo_niche_sims"] = (niche_sims, 0)
+        for key, (values, missing) in matrices.items():
+            stored = adata.obsm.get(key)
+            if len(cell_indices_sorted) == adata.n_obs:
+                # The cells are in observation order, so the result needs no copy.
+                stored = values
+            else:
+                if stored is None or stored.shape[1] != values.shape[1]:
+                    stored = np.full((adata.n_obs, values.shape[1]), missing, dtype=values.dtype)
+                stored = assign_rows_without_overflow(stored, cell_indices_sorted, values)
+            adata.obsm[key] = stored
 
         # Niche values are selected by the *cell* weights, not their own sign.
         counts, cells, niches = _neighbor_statistics(
             cell_sims, niche_sims if has_real_niche_embedding else None
         )
-        labels = adata.obs.index[cell_indices_sorted]
-        adata.obs.loc[labels, "gsMap_homo_neighbor_count"] = counts
-        adata.obs.loc[labels, "gsMap_homo_cell_sims_median"] = cells
-        if niches is not None:
-            adata.obs.loc[labels, "gsMap_homo_niche_sims_median"] = niches
+        columns = {
+            "gsMap_homo_neighbor_count": (counts, 0),
+            "gsMap_homo_cell_sims_median": (cells, np.nan),
+        }
+        if has_real_niche_embedding:
+            columns["gsMap_homo_niche_sims_median"] = (
+                np.nan if niches is None else niches,
+                np.nan,
+            )
+        for key, (values, missing) in columns.items():
+            column = (
+                adata.obs[key].to_numpy(copy=True)
+                if key in adata.obs
+                else np.full(adata.n_obs, missing)
+            )
+            column[cell_indices_sorted] = values
+            adata.obs[key] = column
         return counts
 
     def _calculate_marker_scores_by_cell_type(
@@ -1799,13 +1819,6 @@ class MarkerScoreCalculator:
             return
 
         neighbor_indices, cell_sims, cell_indices_sorted = prepared
-        # Only the rank reader needs physical addresses. Saved neighbors and
-        # marker-row metadata always refer to the original observations.
-        if self._rank_rows is not None:
-            step = max(1, (1 << 20) // neighbor_indices.shape[1])
-            for start in range(0, len(neighbor_indices), step):
-                block = neighbor_indices[start : start + step]
-                block[:] = self._rank_rows[block]
         marker_rows = self.marker_row_writer.append(cell_indices_sorted)
         self._calculate_marker_scores_with_rank_cache(
             cell_type,
@@ -1893,6 +1906,10 @@ class MarkerScoreCalculator:
 
             # Prepare embeddings and initialize the bounded processing pipeline.
             coords, emb_niche, emb_indv, slice_ids = self._prepare_embeddings(adata)
+            # The input file still has these; keep only the normalized matrices.
+            source_arrays = list(adata.obsm)
+            for key in source_arrays:
+                del adata.obsm[key]
             self._initialize_pipeline(
                 rank_memmap,
                 output_memmap,
@@ -1931,6 +1948,9 @@ class MarkerScoreCalculator:
 
             with atomic_output(adata_path) as temporary:
                 adata.write_h5ad(temporary)
+                with h5py.File(adata_path, "r") as source, h5py.File(temporary, "a") as target:
+                    for key in source_arrays:
+                        source.copy(f"obsm/{key}", target["obsm"], name=key)
             row_layout = self.marker_row_writer.finalize()
             output_memmap.publish(
                 metadata_updates={

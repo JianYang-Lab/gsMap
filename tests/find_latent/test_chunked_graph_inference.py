@@ -146,7 +146,10 @@ def test_3d_chunk_halo_preserves_fallback_edges_and_normalized_degrees():
 
 
 class _IdentityEmbeddingModel(torch.nn.Module):
-    def encode(self, x_list, batch):
+    def sample_noise(self, n_rows, batch_rows):
+        return None
+
+    def encode(self, x_list, batch, noise=None):
         del batch
         return [x_list[0][:, :2], x_list[1][:, :2]]
 
@@ -193,7 +196,7 @@ def test_section_inference_never_densifies_the_full_expression_matrix(monkeypatc
         latent_representation_niche="emb_niche",
     )
 
-    observed = InferenceData(
+    inference = InferenceData(
         adata.var_names.tolist(),
         batch_size=len(sample_h5ad_dict),
         model=_IdentityEmbeddingModel(),
@@ -201,12 +204,13 @@ def test_section_inference_never_densifies_the_full_expression_matrix(monkeypatc
         params=params,
         batch_label_encoder=LabelEncoder().fit(list(sample_h5ad_dict)),
     )
-    observed = dict(observed.infer_embedding_sections(sample_h5ad_dict))
+    observed = {
+        name: np.stack(embeddings)
+        for name, *embeddings in inference.iter_embeddings(sample_h5ad_dict)
+    }
 
     assert dense_row_counts
     assert max(dense_row_counts) < adata.n_obs
-    assert sum(item.n_obs for item in observed.values()) == adata.n_obs
-    assert all(item.obsm["emb_cell"].shape == (item.n_obs, 2) for item in observed.values())
-    assert all(item.obsm["emb_niche"].shape == (item.n_obs, 2) for item in observed.values())
-    assert all(np.isfinite(item.obsm["emb_cell"]).all() for item in observed.values())
-    assert all(np.isfinite(item.obsm["emb_niche"]).all() for item in observed.values())
+    assert sum(item.shape[1] for item in observed.values()) == adata.n_obs
+    assert all(item.shape[0] == item.shape[2] == 2 for item in observed.values())
+    assert all(np.isfinite(item).all() for item in observed.values())

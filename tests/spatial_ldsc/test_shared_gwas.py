@@ -30,9 +30,13 @@ def panel(tmp_path):
     return baseline, weights, ref, path
 
 
-def pack(data, blocks):
+def pack(data, blocks, reference=None):
     return prepare_shared_trait_arrays(
-        prepare_snp_data_for_blocks(data, blocks), name="t", filename="t.csv.gz", n_ref=9
+        prepare_snp_data_for_blocks(data, blocks),
+        name="t",
+        filename="t.csv.gz",
+        n_ref=9,
+        reference=reference,
     )
 
 
@@ -53,7 +57,7 @@ def test_shared_reference_matches_individual_and_reapplies_qc(
         expected, _ = loading.prepare_trait_data(cfg, "a", path, bl, w, ref)
         source = loading.SharedGWASReference.build(bl, w, ref.obs_names, cache if cached else None)
         data = source.prepare(cfg, "a", path)
-        same(pack(data, blocks), pack(expected, blocks))
+        same(pack(data, blocks, source), pack(expected, blocks))
         assert data["Nbar"] == np.float32(6000 if cutoff is None else 6250)
         if cached:
             assert len(list(cache.rglob("*.npz"))) == 1
@@ -69,7 +73,25 @@ def test_shared_reference_matches_individual_and_reapplies_qc(
         new_bl, new_w, ref.obs_names, cache if cached else None
     )
     expected, _ = loading.prepare_trait_data(cfg, "a", path, new_bl, new_w, ref)
-    same(pack(src.prepare(cfg, "a", path), 2), pack(expected, 2))
+    same(pack(src.prepare(cfg, "a", path), 2, src), pack(expected, 2))
+
+
+def test_matrix_with_extra_or_reordered_snps_shares_the_reference(panel):
+    bl, w, ref, path = panel
+    cfg = SimpleNamespace(chisq_max=None)
+    matrix = pd.Index(["extra", *ref.obs_names[::-1], "last"])
+    matrix_ref = SimpleNamespace(obs_names=matrix)
+    source = loading.SharedGWASReference.build(bl, w, matrix)
+    expected, _ = loading.prepare_trait_data(cfg, "t", path, bl, w, matrix_ref)
+    data = source.prepare(cfg, "t", path)
+    np.testing.assert_array_equal(data["snp_positions"], expected["snp_positions"])
+    actual, expected = (
+        prepare_shared_trait_arrays(
+            prepare_snp_data_for_blocks(d, 2), name="t", filename="f", n_ref=11, reference=r
+        )
+        for d, r in [(data, source), (expected, None)]
+    )
+    same(actual, expected)
 
 
 def test_cache_invalidation_and_corruption(panel, tmp_path):
@@ -92,7 +114,7 @@ def test_cache_invalidation_and_corruption(panel, tmp_path):
     expected, _ = loading.prepare_trait_data(
         cfg, "t", path, bl.iloc[::-1], w.iloc[::-1], SimpleNamespace(obs_names=ref.obs_names[::-1])
     )
-    same(pack(rev.prepare(cfg, "t", path), 2), pack(expected, 2))
+    same(pack(rev.prepare(cfg, "t", path), 2, rev), pack(expected, 2))
     assert len(list(tmp_path.rglob("*.npz"))) == 2
     replacement = tmp_path / "new.tsv"
     replacement.write_text(path.read_text().replace("16000", "26000"))
@@ -129,7 +151,8 @@ def test_misaligned_and_non_tabular_inputs_use_original_reader(panel, tmp_path):
     bl, w, ref, path = panel
     build = loading.SharedGWASReference.build
     assert build(bl, w.iloc[::-1], ref.obs_names) is None
-    assert build(bl, w, ref.obs_names[::-1]) is None
+    assert build(bl, w, ref.obs_names[1:]) is None  # a reference SNP without a matrix row
+    assert build(bl, w, ref.obs_names.append(ref.obs_names[:1])) is None
     assert build(bl.assign(extra=1), w, ref.obs_names) is None
     for index in [pd.RangeIndex(len(bl)), pd.Index([1, *bl.index[1:]])]:
         assert build(bl.set_axis(index), w.set_axis(index), index) is None

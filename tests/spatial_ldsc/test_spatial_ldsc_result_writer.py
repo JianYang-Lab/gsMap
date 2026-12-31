@@ -366,3 +366,22 @@ def test_concurrent_out_of_order_producers_with_output_backpressure(tmp_path):
         np.testing.assert_array_equal(frame.beta, np.arange(n))
     finally:
         writer.abort()
+
+
+@pytest.mark.parametrize(("rows", "shift"), [(30, 4.0), (5000, 0.5), (5000, 3.0), (5000, -9.0)])
+def test_summary_counts_use_every_row_without_keeping_every_p_value(tmp_path, rows, shift):
+    rng = np.random.default_rng(rows)
+    betas = rng.normal(shift, 1.3, rows).astype(np.float32)
+    ses = np.ones(rows, dtype=np.float32)
+    ses[rng.choice(rows, 3, replace=False)] = np.nan  # failed fits still count as tested spots
+    writer = ResultWriter(
+        _config(), "trait", tmp_path, rows, 10, rows, output_batch_rows=rows // 3
+    )
+    names = pd.Index([f"spot{i}" for i in range(rows)])
+    for chunk, part in enumerate(np.array_split(np.arange(rows), 10)):
+        writer.add_chunk_result(chunk, betas[part], ses[part], names[part], part[0], part[-1] + 1)
+    p = np.sort(pd.read_csv(writer.finalize()).p.to_numpy())
+    passing = np.flatnonzero(p <= 0.001 * np.arange(1, rows + 1) / rows)
+    assert writer._fdr_significant_count() == (passing[-1] + 1 if passing.size else 0)
+    assert writer.bonferroni_significant == np.count_nonzero(p < 0.05 / rows)
+    assert sum(map(len, writer.small_p_values)) == np.count_nonzero(p <= 0.001)

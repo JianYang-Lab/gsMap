@@ -8,12 +8,7 @@ from typing import Any
 import numpy as np
 import torch
 import yaml
-from torch.utils.data import (
-    DataLoader,
-    SubsetRandomSampler,
-    TensorDataset,
-    random_split,
-)
+from torch.utils.data import DataLoader, Sampler, TensorDataset, random_split
 
 from gsMap.config import FindLatentRepresentationsConfig
 
@@ -25,7 +20,7 @@ from .checkpoint import (
 )
 from .gnn.st_model import StEmbeding
 from .gnn.train_step import ModelTrain
-from .section_data import cell_qc_summary
+from .section_data import cell_qc_summary, section_source
 from .st_process import (
     InferenceData,
     TrainingData,
@@ -35,6 +30,7 @@ from .st_process import (
     convert_to_human_genes,
     create_subsampled_adata,
     find_common_hvg,
+    human_gene_table,
 )
 
 logger = logging.getLogger(__name__)
@@ -79,6 +75,28 @@ def index_splitter(n, splits):
     return random_split(idx, splits_tensor)
 
 
+class ShuffledBatches(Sampler):
+    """Yield index tensors so that a batch is gathered once instead of row by row.
+
+    Order and random stream equal ``SubsetRandomSampler`` with automatic batching.
+    """
+
+    def __init__(self, indices: torch.Tensor, batch_size: int):
+        self.indices = indices
+        self.batch_size = batch_size
+
+    def __len__(self):
+        return -(-len(self.indices) // self.batch_size)
+
+    def __iter__(self):
+        yield from self.indices[torch.randperm(len(self.indices))].split(self.batch_size)
+
+
+def _batch_loader(dataset: TensorDataset, subset, batch_size: int) -> DataLoader:
+    indices = torch.as_tensor(subset.indices)
+    return DataLoader(dataset, sampler=ShuffledBatches(indices, batch_size), batch_size=None)
+
+
 def _serialize_label_names(label_name: Any) -> list[Any]:
     """Return annotation labels in a YAML-safe list for run metadata."""
 
@@ -102,6 +120,24 @@ def write_latent_representation_outputs(
 
     output_path = config.latent_dir / f"{sample_name}_add_latent.h5ad"
     adata.write_h5ad(output_path)
+    logger.info("Saved latent representation to %s", output_path)
+    return OrderedDict({sample_name: output_path})
+
+
+def _stream_latent_representation_outputs(
+    source, embeddings, gene_homolog_dict, *, sample_name, config
+) -> OrderedDict[str, Path]:
+    """Write the same H5AD as above without loading the section's expression."""
+
+    genes, var = human_gene_table(source.var, gene_homolog_dict, config.species)
+    # Copying a view drops categories, and their colors, that QC left without cells.
+    annotated = source.annotations()[:, genes].copy()
+    annotated.var = var
+    annotated.obsm.update(embeddings)
+    output_path = config.latent_dir / f"{sample_name}_add_latent.h5ad"
+    source.write_h5ad(
+        output_path, annotated, genes, depth=config.data_layer in ["count", "counts"]
+    )
     logger.info("Saved latent representation to %s", output_path)
     return OrderedDict({sample_name: output_path})
 
@@ -213,8 +249,6 @@ def run_find_latent_representation(config: FindLatentRepresentationsConfig) -> d
 
     # Split the data to trainning (80%) and validation (20%).
     train_idx, val_idx = index_splitter(get_trainning_data.expression_gcn_merge.size(0), [80, 20])
-    train_sampler = SubsetRandomSampler(train_idx)
-    val_sampler = SubsetRandomSampler(val_idx)
 
     # Configure the data loader
     dataset = TensorDataset(
@@ -223,8 +257,8 @@ def run_find_latent_representation(config: FindLatentRepresentationsConfig) -> d
         get_trainning_data.expression_merge,
         get_trainning_data.label_merge,
     )
-    train_loader = DataLoader(dataset=dataset, batch_size=config.batch_size, sampler=train_sampler)
-    val_loader = DataLoader(dataset=dataset, batch_size=config.batch_size, sampler=val_sampler)
+    train_loader = _batch_loader(dataset, train_idx, config.batch_size)
+    val_loader = _batch_loader(dataset, val_idx, config.batch_size)
 
     # Model trainning
     gsMap_embedding_finder = ModelTrain(
@@ -272,6 +306,11 @@ def run_find_latent_representation(config: FindLatentRepresentationsConfig) -> d
     ):
         raise RuntimeError("Model checkpoint has incompatible encoder or batch-label semantics")
     gsmap_embedding_model = gsMap_embedding_finder.model
+    batch_label_encoder = get_trainning_data.batch_label_encoder
+    graph_context_mode = get_trainning_data.graph_context_mode
+    # Training features are the largest arrays left; inference streams its own.
+    gsMap_embedding_finder.set_loaders(None)
+    del get_trainning_data, dataset, train_loader, val_loader
 
     # Configure the inference
     infer = InferenceData(
@@ -280,13 +319,14 @@ def run_find_latent_representation(config: FindLatentRepresentationsConfig) -> d
         gsmap_embedding_model,
         label_name,
         config,
-        get_trainning_data.batch_label_encoder,
+        batch_label_encoder,
     )
 
     output_h5ad_path_dict: OrderedDict[str, Path] = OrderedDict()
     # Do the DEG in the training adata if annotation is provided and high quality cell QC is enabled
     module_score_threshold_dict = {}
-    if config.high_quality_cell_qc and config.annotation is not None:
+    module_score_qc = config.high_quality_cell_qc and config.annotation is not None
+    if module_score_qc:
         # Calculate module scores for training data
         training_adata = calculate_module_score(training_adata, config.annotation)
 
@@ -315,40 +355,47 @@ def run_find_latent_representation(config: FindLatentRepresentationsConfig) -> d
     training_adata.write_h5ad(training_adata_path)
     logger.info(f"Saved training adata to {training_adata_path}")
 
-    if config.graph_mode == "section_aware_3d":
-        inferred_adatas = infer.infer_embedding_sections(config.sample_h5ad_dict)
-    else:
-        inferred_adatas = (
-            (sample_name, infer.infer_embedding_single(sample_name, st_file))
-            for sample_name, st_file in config.sample_h5ad_dict.items()
-        )
+    if not module_score_qc:
+        del training_adata
 
-    for sample_name, adata in inferred_adatas:
-        # Calculate module scores and apply QC for each annotation
-        if config.high_quality_cell_qc and config.annotation is not None:
-            # Calculate module scores for this sample using the same DEGs from training
-            logger.info(f"Calculating module scores for {sample_name}...")
-
-            # Get DEG results from training data
-            deg_results = training_adata.uns["rank_genes_groups"]
-
-            # Keep the same gene list as training data, because the module score is based on the training data.
-            # This is critical for proper normalization: without this filter, normalize_total()
-            # would compute different scaling factors compared to training data.
-            adata = adata[:, training_adata.var_names].copy()
-
-            # Calculate module scores using existing DEG results
-            adata = calculate_module_scores_from_degs(adata, deg_results, config.annotation)
-
-            # Apply QC based on module score thresholds
-            if config.annotation in adata.obs.columns:
-                adata = apply_module_score_qc(
-                    adata, config.annotation, module_score_threshold_dict
+    for sample_name, emb_cell, emb_niche in infer.iter_embeddings(config.sample_h5ad_dict):
+        source = section_source(config.sample_h5ad_dict[sample_name], config)
+        embeddings = {
+            config.latent_representation_cell: emb_cell,
+            config.latent_representation_niche: emb_niche,
+        }
+        if not module_score_qc:
+            output_h5ad_path_dict.update(
+                _stream_latent_representation_outputs(
+                    source, embeddings, gene_homolog_dict, sample_name=sample_name, config=config
                 )
-            else:
-                logger.warning(
-                    f"Annotation '{config.annotation}' not found in {sample_name}, skipping QC"
-                )
+            )
+            continue
+
+        # Module scores need the normalized expression of the whole section.
+        adata = source.load(all_obsm=True)
+        adata.obsm.update(embeddings)
+        # Calculate module scores for this sample using the same DEGs from training
+        logger.info(f"Calculating module scores for {sample_name}...")
+
+        # Get DEG results from training data
+        deg_results = training_adata.uns["rank_genes_groups"]
+
+        # Keep the same gene list as training data, because the module score is based on the training data.
+        # This is critical for proper normalization: without this filter, normalize_total()
+        # would compute different scaling factors compared to training data.
+        adata = adata[:, training_adata.var_names].copy()
+
+        # Calculate module scores using existing DEG results
+        adata = calculate_module_scores_from_degs(adata, deg_results, config.annotation)
+
+        # Apply QC based on module score thresholds
+        if config.annotation in adata.obs.columns:
+            adata = apply_module_score_qc(adata, config.annotation, module_score_threshold_dict)
+        else:
+            logger.warning(
+                f"Annotation '{config.annotation}' not found in {sample_name}, skipping QC"
+            )
 
         # Transfer to human gene names
         adata = convert_to_human_genes(adata, gene_homolog_dict, species=config.species)
@@ -399,10 +446,8 @@ def run_find_latent_representation(config: FindLatentRepresentationsConfig) -> d
             "n_epochs": int(config.itermax),
             "patience": int(config.patience),
             "two_stage": config.two_stage,
-            "graph_context_mode": get_trainning_data.graph_context_mode,
-            "batch_label_classes": [
-                str(label) for label in get_trainning_data.batch_label_encoder.classes_
-            ],
+            "graph_context_mode": graph_context_mode,
+            "batch_label_classes": [str(label) for label in batch_label_encoder.classes_],
         },
         "outputs": {
             "latent_files": output_h5ad_path_dict_str,

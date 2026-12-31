@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from gsMap.config import SpatialLDSCConfig
 
 logger = logging.getLogger("gsMap.spatial_ldsc.result_writer")
+_FDR_ALPHA = 0.001
 
 
 def _format_probabilities(values: np.ndarray) -> pa.Array:
@@ -131,9 +132,12 @@ class ResultWriter:
         self.min_spot_start = float("inf")
         self.max_spot_end = 0
 
-        self.p_values = np.empty(expected_cells, dtype=np.float64)
+        # Only p-values up to the FDR level can pass it (their ranks are the
+        # lowest), so the summary does not need the others.
+        self.small_p_values: list[np.ndarray] = []
         self.rows_written = 0
         self.nominal_significant = 0
+        self.bonferroni_significant = 0
         self.failed_cells = 0
         self.max_neg_log10_p = float("-inf")
 
@@ -312,9 +316,10 @@ class ResultWriter:
                 f"LDSC writer received {end_row:,} rows, exceeding expected "
                 f"{self.expected_cells:,}"
             )
-        self.p_values[self.rows_written : end_row] = p_values
+        self.small_p_values.append(p_values[p_values <= _FDR_ALPHA])
         self.rows_written = end_row
         self.nominal_significant += int(np.count_nonzero(p_values < 0.05))
+        self.bonferroni_significant += int(np.count_nonzero(p_values < 0.05 / self.expected_cells))
         if np.isfinite(neg_log10_p).any():
             self.max_neg_log10_p = max(
                 self.max_neg_log10_p,
@@ -410,24 +415,17 @@ class ResultWriter:
             self.max_spot_end,
         )
 
-    def _fdr_significant_count(self, alpha: float = 0.001) -> int:
-        sorted_p = np.sort(self.p_values[: self.rows_written])
-        n_values = sorted_p.size
-        maximum_rank = 0
-        block_size = 1_000_000
-        for start in range(0, n_values, block_size):
-            end = min(start + block_size, n_values)
-            ranks = np.arange(start + 1, end + 1, dtype=np.float64)
-            passing = np.flatnonzero(sorted_p[start:end] <= alpha * ranks / n_values)
-            if passing.size:
-                maximum_rank = start + int(passing[-1]) + 1
-        return maximum_rank
+    def _fdr_significant_count(self) -> int:
+        """Benjamini-Hochberg count over all rows, from the retained p-values."""
+        sorted_p = np.sort(np.concatenate(self.small_p_values))
+        ranks = np.arange(1, sorted_p.size + 1, dtype=np.float64)
+        passing = np.flatnonzero(sorted_p <= _FDR_ALPHA * ranks / self.rows_written)
+        return int(passing[-1]) + 1 if passing.size else 0
 
     def _log_statistics(self, output_path: Path) -> None:
-        bonferroni_threshold = 0.05 / self.rows_written
-        p_values = self.p_values[: self.rows_written]
-        n_bonferroni = int(np.count_nonzero(p_values < bonferroni_threshold))
-        n_fdr = self._fdr_significant_count(alpha=0.001)
+        # finalize() has checked that every expected row was written.
+        bonferroni_threshold = 0.05 / self.expected_cells
+        n_fdr = self._fdr_significant_count()
 
         logger.info("=" * 70)
         logger.info("STATISTICAL SUMMARY")
@@ -443,7 +441,7 @@ class ResultWriter:
             )
         logger.info(f"Nominally significant (p < 0.05): {self.nominal_significant:,}")
         logger.info(f"Bonferroni threshold: {bonferroni_threshold:.2e}")
-        logger.info(f"Bonferroni significant: {n_bonferroni:,}")
-        logger.info(f"FDR significant (alpha=0.001): {n_fdr:,}")
+        logger.info(f"Bonferroni significant: {self.bonferroni_significant:,}")
+        logger.info(f"FDR significant (alpha={_FDR_ALPHA}): {n_fdr:,}")
         logger.info("=" * 70)
         logger.info(f"Results saved to: {output_path}")

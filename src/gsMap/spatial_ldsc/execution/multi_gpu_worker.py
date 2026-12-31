@@ -117,6 +117,7 @@ def run_worker(request):
             right - left,
             emit_header=rank == 0,
             progress_callback=record_progress,
+            release_prepared=True,
         )
         device = torch.cuda.get_device_properties(0)
         (staging / f"worker-{rank}.json").write_text(

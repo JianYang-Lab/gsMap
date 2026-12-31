@@ -1961,14 +1961,17 @@ def _save_metadata(
         coords = coords.loc[common]
         ldsc_results = ldsc_results.loc[common]
     # Keep the LDSC row order and the existing coordinate-first column order.
-    # Build one independent frame instead of repeatedly copying all traits.
+    # The frame shares its columns with both inputs: copying and consolidating
+    # them would hold the cells x traits table several times. Later steps only
+    # replace whole columns, so the inputs never change.
     cols_to_use = ldsc_results.columns.difference(coords.columns)
     metadata = pd.DataFrame(
         {
             "spot": coords.index,
             **{column: coords[column].array for column in coords},
             **{column: ldsc_results[column].array for column in cols_to_use},
-        }
+        },
+        copy=False,
     )
     write_metadata(metadata, report_dir / "spot_metadata.csv")
 

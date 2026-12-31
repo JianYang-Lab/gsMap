@@ -40,6 +40,7 @@ from scipy.sparse import csr_matrix
 
 from gsMap.config import LatentToGeneConfig
 from gsMap.config.latent2gene_config import ExpressionDataType, validate_expression_contract
+from gsMap.utils.csr_rows import read_csr_rows
 from gsMap.utils.expression_qc import (
     canonical_expression_block,
     expression_row_metrics,
@@ -62,7 +63,9 @@ _MAX_HISTOGRAM_RANK_VALUE = 65_536
 _RANK_LOG_PERCENT_STEP = 10
 _RANK_LOG_INTERVAL_SECONDS = 60.0
 _GENE_INDEX_REMAP_CHUNK = 8_000_000
-_UNSORTED_CSR_SCAN_MIN_NNZ = 1_000_000
+_UNSORTED_CSR_SCAN_MIN_NNZ = 100_000
+# Encoded rank rows waiting for a slow filesystem; more would only hold memory.
+_MAX_QUEUED_RANK_BYTES = 512 * _MIB
 
 
 class _RankProgressReporter:
@@ -381,29 +384,62 @@ class _RankInputRequest:
 
 @dataclass(slots=True)
 class _RankInput:
-    """Materialized subset needed by rank calculation and latent concatenation."""
+    """Cell metadata of one section, with its expression rows still on disk."""
 
     sample_name: str
     slice_id: int
-    X: csr_matrix
+    X: "_SectionRows"
     obs: pd.DataFrame
     var_names: list[str]
     obsm: dict[str, Any]
     matrix_source: str
-    metadata_read_seconds: float
-    matrix_read_seconds: float
-    obsm_read_seconds: float
-    prepare_seconds: float
+    input_seconds: float
     gene_order_aligned: bool
 
-    @property
-    def input_seconds(self) -> float:
-        return (
-            self.metadata_read_seconds
-            + self.matrix_read_seconds
-            + self.obsm_read_seconds
-            + self.prepare_seconds
-        )
+
+class _SectionRows:
+    """Kept expression rows of one section, prepared for ranking block by block.
+
+    Only the requested rows are in memory, so a section may be larger than RAM.
+    """
+
+    def __init__(self, path: Path, layer: str, rows: np.ndarray, columns, n_genes: int):
+        self.path = path
+        self.layer = layer
+        self.rows = rows
+        self.canonical_to_current = columns
+        self.shape = (len(rows), n_genes)
+
+    def blocks(self, block_rows: int) -> Iterator[csr_matrix]:
+        """Yield consecutive float32 blocks of ``block_rows`` rows."""
+        with h5py.File(self.path, "r") as handle:
+            node, _ = _select_rank_matrix_element(handle, self.layer)
+            if isinstance(node, h5py.Dataset):
+                matrix = node
+            elif node.attrs.get("encoding-type") == "csr_matrix":
+                matrix = sparse_dataset(node)
+            else:
+                # CSC has no row access; convert it once.
+                matrix = read_elem(node).tocsr()
+            for start in range(0, len(self.rows), block_rows):
+                yield self._prepare(read_csr_rows(matrix, self.rows[start : start + block_rows]))
+
+    def _prepare(self, block: csr_matrix) -> csr_matrix:
+        # Ranking scatters by gene, so a permutation of *distinct* columns is
+        # immaterial. scipy.sparse.astype implicitly sorts to merge duplicates.
+        # Only bypass that sort for a proven unique, privately loaded block.
+        unique = _rank_columns_unique(block)
+        if block.dtype != np.float32:
+            if unique:
+                block.data = block.data.astype(np.float32)
+            else:
+                block = block.astype(np.float32)
+        if self.canonical_to_current is not None:
+            block = _align_csr_gene_columns(block, self.canonical_to_current)
+        if not unique:
+            block.sum_duplicates()
+        block.eliminate_zeros()
+        return block
 
 
 def _subset_obsm_rows(
@@ -529,37 +565,30 @@ def _select_rank_matrix_element(
 
 
 def _read_rank_input(request: _RankInputRequest) -> _RankInput:
-    """Read only obs, var names, the selected expression matrix, and obsm.
+    """Read obs, var names and obsm, and locate the selected expression matrix.
 
-    In particular, this deliberately does not materialize ``raw`` or ``X`` when
-    the configured expression layer exists.
+    ``raw`` and the unselected expression matrices are never read. The selected
+    one is read later, in the row blocks that ranking asks for.
     """
+    started_at = time.perf_counter()
     keep = np.asarray(request.keep_mask, dtype=bool)
-
-    metadata_started_at = time.perf_counter()
     with h5py.File(request.h5ad_path, "r") as handle:
         obs = read_elem(handle["obs"])
         var_names = read_dataframe_columns(handle["var"], ()).index.astype(str).tolist()
-        metadata_read_seconds = time.perf_counter() - metadata_started_at
-
-        matrix_started_at = time.perf_counter()
-        matrix_element, matrix_source = _select_rank_matrix_element(handle, request.data_layer)
-        X = read_elem(matrix_element)
-        matrix_read_seconds = time.perf_counter() - matrix_started_at
-
-        obsm_started_at = time.perf_counter()
+        matrix, matrix_source = _select_rank_matrix_element(handle, request.data_layer)
+        matrix_shape = tuple(
+            matrix.shape if isinstance(matrix, h5py.Dataset) else sparse_dataset(matrix).shape
+        )
         obsm = read_elem(handle["obsm"]) if "obsm" in handle else {}
-        obsm_read_seconds = time.perf_counter() - obsm_started_at
 
-    prepare_started_at = time.perf_counter()
     if keep.ndim != 1 or keep.size != obs.shape[0]:
         raise ValueError(
             f"Filter mask for {request.sample_name} has shape {keep.shape}; "
             f"expected ({obs.shape[0]},)"
         )
-    if X.shape != (obs.shape[0], len(var_names)):
+    if matrix_shape != (obs.shape[0], len(var_names)):
         raise ValueError(
-            f"Expression matrix for {request.sample_name} has shape {X.shape}; "
+            f"Expression matrix for {request.sample_name} has shape {matrix_shape}; "
             f"expected ({obs.shape[0]}, {len(var_names)})"
         )
     canonical_to_current = (
@@ -571,6 +600,8 @@ def _read_rank_input(request: _RankInputRequest) -> _RankInput:
         if request.expected_var_names is not None
         else None
     )
+    if canonical_to_current is not None:
+        var_names = list(request.expected_var_names)
 
     # Match AnnData.obs_names_make_unique() before filtering so observation
     # identities remain exactly the same when duplicate rows are removed.
@@ -583,45 +614,22 @@ def _read_rank_input(request: _RankInputRequest) -> _RankInput:
     for column in obs.select_dtypes(include="category"):
         obs[column] = obs[column].cat.remove_unused_categories()
 
-    if not keep.all():
-        X = X[keep]
-    if not hasattr(X, "tocsr"):
-        X = csr_matrix(X, dtype=np.float32)
-    else:
-        X = X.tocsr()
-    # Ranking scatters by gene, so a permutation of *distinct* columns is
-    # immaterial. scipy.sparse.astype implicitly sorts to merge duplicates.
-    # Only bypass that sort for a proven unique, privately loaded matrix.
-    unique = _rank_columns_unique(X)
-    if X.dtype != np.float32:
-        if unique:
-            X.data = X.data.astype(np.float32)
-        else:
-            X = X.astype(np.float32)
-    gene_order_aligned = canonical_to_current is not None
-    if canonical_to_current is not None:
-        X = _align_csr_gene_columns(X, canonical_to_current)
-        var_names = list(request.expected_var_names)
-    if not unique:
-        X.sum_duplicates()
-    X.eliminate_zeros()
-
-    obsm = _subset_obsm_rows(obsm, keep, obs.index)
-    prepare_seconds = time.perf_counter() - prepare_started_at
-
     return _RankInput(
         sample_name=request.sample_name,
         slice_id=request.slice_id,
-        X=X,
+        X=_SectionRows(
+            Path(request.h5ad_path),
+            request.data_layer,
+            np.flatnonzero(keep),
+            canonical_to_current,
+            len(var_names),
+        ),
         obs=obs,
         var_names=var_names,
-        obsm=obsm,
+        obsm=_subset_obsm_rows(obsm, keep, obs.index),
         matrix_source=matrix_source,
-        metadata_read_seconds=metadata_read_seconds,
-        matrix_read_seconds=matrix_read_seconds,
-        obsm_read_seconds=obsm_read_seconds,
-        prepare_seconds=prepare_seconds,
-        gene_order_aligned=gene_order_aligned,
+        input_seconds=time.perf_counter() - started_at,
+        gene_order_aligned=canonical_to_current is not None,
     )
 
 
@@ -657,13 +665,29 @@ def _prefetched_rank_inputs(
             else:
                 next_future = executor.submit(loader, next_request)
 
-            yield rank_input, exposed_wait_seconds
+            # The finished future would keep this section alive during the next one.
             future = next_future
+            yield rank_input, exposed_wait_seconds
+            del rank_input
 
     try:
         yield iterate()
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
+
+
+def _rank_chunks(X, chunk_size: int) -> Iterator[csr_matrix]:
+    """Yield row chunks; chunks read from disk are loaded one ahead of the ranking."""
+    if not isinstance(X, _SectionRows):
+        for start in range(0, X.shape[0], chunk_size):
+            yield X[start : start + chunk_size]
+        return
+    blocks = X.blocks(chunk_size)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="rank-rows") as executor:
+        future = executor.submit(next, blocks, None)
+        while (block := future.result()) is not None:
+            future = executor.submit(next, blocks, None)
+            yield block
 
 
 @jit
@@ -681,7 +705,7 @@ def jax_process_chunk(dense_matrix, valid_rows):
 
 
 def rank_data_jax(
-    X: csr_matrix,
+    X: "csr_matrix | _SectionRows",
     n_genes,
     memmap_dense=None,
     metadata: dict[str, Any] | None = None,
@@ -696,7 +720,7 @@ def rank_data_jax(
     """Exact sparse rank calculation with a fixed-shape dense-JAX fallback.
 
     Args:
-        X: Input sparse matrix
+        X: Input sparse matrix, or section rows that are read chunk by chunk
         n_genes: Total number of genes
         memmap_dense: Optional MemMapDense instance for writing
         metadata: Optional metadata dictionary
@@ -718,8 +742,6 @@ def rank_data_jax(
         raise ValueError(
             f"Input matrix has {n_cols} genes but rank calculation expected {n_genes}"
         )
-    if X.nnz == 0:
-        raise ValueError("Input matrix must contain at least one non-zero expression value")
     if chunk_size < 1:
         raise ValueError("Rank chunk_size must be positive")
     if write_interval < 1:
@@ -731,20 +753,9 @@ def rank_data_jax(
     sum_log_ranks = np.zeros(n_genes, dtype=np.float32)
     sum_frac = np.zeros(n_genes, dtype=np.float32)
 
-    use_sparse_backend = _all_finite(X.data)
-    if use_sparse_backend:
-        rank_threads = _configure_rank_numba_threads()
-        log_rank_float32, log_rank_float16_bits = _build_log_rank_lookup(n_genes)
-        backend_name = "sparse-numba"
-        logger.debug(
-            f"Rank backend for {metadata.get('name', 'unknown') if metadata else 'unknown'}: "
-            f"sparse-numba with {rank_threads} threads"
-        )
-    else:
-        log_rank_float32 = None
-        log_rank_float16_bits = None
-        backend_name = "dense-jax"
-        logger.warning("Non-finite expression values detected; using dense-JAX rank fallback")
+    rank_threads = _configure_rank_numba_threads()
+    log_rank_float32, log_rank_float16_bits = _build_log_rank_lookup(n_genes)
+    dense_chunks = 0
 
     # Process in chunks to manage memory
     chunk_size = min(chunk_size, n_rows)
@@ -756,15 +767,17 @@ def rank_data_jax(
     sample_started_at = time.perf_counter()
     processed_cells = 0
     sample_name = str(metadata.get("name", "unknown")) if metadata else "unknown"
+    input_wait_seconds = 0.0
     compute_seconds = 0.0
-    accumulation_seconds = 0.0
     output_enqueue_seconds = 0.0
 
-    for start_idx in range(0, n_rows, chunk_size):
-        chunk_started_at = time.perf_counter()
-        end_idx = min(start_idx + chunk_size, n_rows)
-
-        chunk_X = X[start_idx:end_idx]
+    end_idx = 0
+    chunks = _rank_chunks(X, chunk_size)
+    chunk_started_at = time.perf_counter()
+    for chunk_X in chunks:
+        input_wait_seconds += time.perf_counter() - chunk_started_at
+        start_idx = end_idx
+        end_idx = start_idx + chunk_X.shape[0]
         valid_rows = end_idx - start_idx
         output_rows = None
         if write_order is not None:
@@ -775,7 +788,7 @@ def rank_data_jax(
             output_rows = np.empty_like(expected)
             output_rows[local] = expected
         compute_started_at = time.perf_counter()
-        if use_sparse_backend:
+        if _all_finite(chunk_X.data):
             chunk_log_rank_bits, chunk_sum_log_ranks, chunk_sum_frac = _sparse_log_rank_bits(
                 chunk_X.indptr,
                 chunk_X.indices,
@@ -787,6 +800,11 @@ def rank_data_jax(
             )
             chunk_log_ranks_np = chunk_log_rank_bits.view(np.float16)
         else:
+            if not dense_chunks:
+                logger.warning(
+                    "Non-finite expression values detected; using dense-JAX rank fallback"
+                )
+            dense_chunks += 1
             chunk_dense = chunk_X.toarray().astype(np.float32, copy=False)
             if valid_rows < chunk_size:
                 padded = np.zeros((chunk_size, n_cols), dtype=np.float32)
@@ -798,13 +816,12 @@ def rank_data_jax(
             chunk_log_ranks_np = np.asarray(chunk_log_ranks[:valid_rows])
             if write_order is not None:
                 chunk_log_ranks_np = chunk_log_ranks_np[local]
-        compute_seconds += time.perf_counter() - compute_started_at
+        del chunk_X
 
         # Update global accumulators
-        accumulation_started_at = time.perf_counter()
         sum_log_ranks += np.asarray(chunk_sum_log_ranks, dtype=np.float32)
         sum_frac += np.asarray(chunk_sum_frac, dtype=np.float32)
-        accumulation_seconds += time.perf_counter() - accumulation_started_at
+        compute_seconds += time.perf_counter() - compute_started_at
 
         pending_chunks.append(chunk_log_ranks_np)
         # Calculate global indices for this chunk
@@ -846,14 +863,15 @@ def rank_data_jax(
             elapsed_time = time.perf_counter() - sample_started_at
             speed = processed_cells / elapsed_time if elapsed_time > 0 else 0
             progress.update(progress_task, advance=chunk_cells, speed=f"{speed:.0f}")
+        chunk_started_at = time.perf_counter()
 
+    if not sum_frac.any():
+        raise ValueError("Input matrix must contain at least one non-zero expression value")
     elapsed_seconds = time.perf_counter() - sample_started_at
-    logger.debug(
-        f"Rank backend summary for {sample_name}: backend={backend_name}, "
-        f"cells={n_rows:,}, elapsed={elapsed_seconds:.2f}s "
-        f"({n_rows / elapsed_seconds:,.0f} cells/s); "
-        f"compute={compute_seconds:.2f}s, accumulate={accumulation_seconds:.2f}s, "
-        f"output enqueue={output_enqueue_seconds:.2f}s"
+    logger.info(
+        f"Rank timing for {sample_name}: {rank_threads} threads, "
+        f"input wait={input_wait_seconds:.2f}s, compute={compute_seconds:.2f}s, "
+        f"output enqueue={output_enqueue_seconds:.2f}s, total={elapsed_seconds:.2f}s"
     )
     return sum_log_ranks, sum_frac
 
@@ -1117,9 +1135,7 @@ class RankCalculator:
             for st_id, (sample_name, h5ad_path) in enumerate(sample_h5ad_dict.items())
             if int(sample_keep_indices[sample_name].sum()) > 0
         ]
-        cumulative_input_seconds = 0.0
-        exposed_input_wait_seconds = 0.0
-        logger.info("Rank input plan: selective HDF5 components with one-section prefetch")
+        logger.info("Rank input plan: selective HDF5 components, expression in row blocks")
 
         # Create overall section progress tracking
         with Progress(
@@ -1144,18 +1160,12 @@ class RankCalculator:
                 for rank_input, prefetch_wait_seconds in prefetched_inputs:
                     st_id = rank_input.slice_id
                     sample_name = rank_input.sample_name
-                    X = rank_input.X
-                    cumulative_input_seconds += rank_input.input_seconds
-                    exposed_input_wait_seconds += prefetch_wait_seconds
 
                     input_message = (
                         f"Rank input ready: {sample_name} "
                         f"({st_id + 1}/{len(sample_h5ad_dict)}); "
                         f"source={rank_input.matrix_source}; "
-                        f"metadata={rank_input.metadata_read_seconds:.2f}s, "
-                        f"matrix={rank_input.matrix_read_seconds:.2f}s, "
-                        f"obsm={rank_input.obsm_read_seconds:.2f}s, "
-                        f"prepare={rank_input.prepare_seconds:.2f}s, "
+                        f"metadata={rank_input.input_seconds:.2f}s, "
                         "gene_order="
                         f"{'aligned' if rank_input.gene_order_aligned else 'canonical'}, "
                         f"exposed_wait={prefetch_wait_seconds:.2f}s"
@@ -1187,8 +1197,7 @@ class RankCalculator:
                             f"writers={rank_writer_workers}"
                         )
                         # Initialize the dense float16 rank matrix once its width is known.
-                        # Each queued write holds up to batch x interval float16 rows;
-                        # keep at most ~2 GiB of them waiting for the filesystem.
+                        # Each queued write holds up to batch x interval float16 rows.
                         write_bytes = rank_batch_size * rank_write_interval * n_genes * 2
                         rank_memmap = MemMapDense(
                             str(rank_memmap_path),
@@ -1197,7 +1206,7 @@ class RankCalculator:
                             mode="w",
                             num_write_workers=rank_writer_workers,
                             tmp_dir=self.config.memmap_tmp_dir,
-                            queue_size=min(100, max(2, (2 * 1024**3) // max(1, write_bytes))),
+                            queue_size=min(100, max(2, _MAX_QUEUED_RANK_BYTES // write_bytes)),
                         )
                         self._active_rank_memmap = rank_memmap
                         if (
@@ -1215,7 +1224,7 @@ class RankCalculator:
                         sum_log_ranks = np.zeros(n_genes, dtype=np.float64)
                         sum_frac = np.zeros(n_genes, dtype=np.float64)
 
-                    n_cells = X.shape[0]
+                    n_cells = rank_input.X.shape[0]
                     write_order = None
                     if RANK_ROW_KEY in rank_input.obs:
                         raise ValueError(f"Reserved rank column already exists: {RANK_ROW_KEY}")
@@ -1256,7 +1265,7 @@ class RankCalculator:
                         }
                         sample_rank_started_at = time.perf_counter()
                         batch_sum_log_ranks, batch_frac = rank_data_jax(
-                            X,
+                            rank_input.X,
                             n_genes,
                             memmap_dense=rank_memmap,
                             metadata=metadata,
@@ -1285,8 +1294,7 @@ class RankCalculator:
                     processed_cells_total += n_cells
                     section_progress.update(section_task, advance=1)
 
-                    # The output only needs cell metadata and latent arrays. The
-                    # expression matrix is released at the end of this iteration.
+                    # The output only needs cell metadata and latent arrays.
                     minimal_adata = ad.AnnData(
                         X=csr_matrix((n_cells, n_genes), dtype=np.float32),
                         obs=rank_input.obs,
@@ -1296,23 +1304,7 @@ class RankCalculator:
                     adata_list.append(minimal_adata)
                     n_total_cells += n_cells
 
-                    # Release sparse buffers by reference count. A full heap
-                    # collection here would stop the overlapping input reader.
-                    del rank_input, X, minimal_adata
-
-            hidden_input_seconds = max(0.0, cumulative_input_seconds - exposed_input_wait_seconds)
-            hidden_input_fraction = (
-                hidden_input_seconds / cumulative_input_seconds
-                if cumulative_input_seconds > 0
-                else 0.0
-            )
-            logger.info(
-                "Rank input pipeline summary: "
-                f"selective_load={cumulative_input_seconds:.2f}s; "
-                f"exposed_wait={exposed_input_wait_seconds:.2f}s; "
-                f"hidden_by_prefetch={hidden_input_seconds:.2f}s "
-                f"({hidden_input_fraction:.1%})"
-            )
+                    del rank_input, minimal_adata
 
             rank_section_seconds = time.perf_counter() - rank_section_started_at
             active_rank_seconds = (

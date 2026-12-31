@@ -12,6 +12,16 @@ import numpy as np
 from numba import njit
 from scipy import sparse as sp
 
+from gsMap.spatial_ldsc.data.traits import SharedReferenceTrait
+
+
+def _has_two_annotations(trait):
+    """Shared-reference traits have this layout by construction; do not gather them."""
+    if isinstance(trait, SharedReferenceTrait):
+        return True
+    baseline = trait["baseline"]
+    return baseline.ndim == 2 and baseline.shape[1] == 3 and np.all(baseline[:, -1] == 1)
+
 
 def supports_moments(sparse, prepared):
     """The fused fast path has spatial + two annotations + unit intercept."""
@@ -20,12 +30,7 @@ def supports_moments(sparse, prepared):
         and sp.isspmatrix_csr(sparse)
         and sparse.dtype == np.float32
         and prepared
-        and all(
-            d["baseline"].ndim == 2
-            and d["baseline"].shape[1] == 3
-            and np.all(d["baseline"][:, -1] == 1)
-            for d in prepared
-        )
+        and all(_has_two_annotations(d) for d in prepared)
     )
 
 
@@ -75,26 +80,29 @@ def prepare_moment_design(sparse, prepared, n_blocks, *, workers=1):
         ordered = np.all(idx[1:] > idx[:-1])
         if not ordered and len(np.unique(idx)) != size:
             raise ValueError("Invalid trait SNP mapping")
-        if d["baseline"].shape != (size, 3):
+        baseline = d["baseline"]
+        if baseline.shape != (size, 3):
             raise ValueError("Invalid baseline shape")
-        for key in ("N", "chisq", "baseline_sum", "w_ld"):
-            if np.asarray(d[key]).shape != (size,) or not np.isfinite(d[key]).all():
+        arrays = {
+            key: np.asarray(d[key], dtype=np.float32)
+            for key in ("N", "chisq", "baseline_sum", "w_ld")
+        }
+        for key, values in arrays.items():
+            if values.shape != (size,) or not np.isfinite(values).all():
                 raise ValueError(f"Invalid trait array: {key}")
+        n, y, total = arrays["N"], arrays["chisq"], arrays["baseline_sum"]
         nbar = float(d["Nbar"])
-        if not np.isfinite(nbar) or nbar <= 0 or np.any(d["N"] <= 0):
+        if not np.isfinite(nbar) or nbar <= 0 or np.any(n <= 0):
             raise ValueError("Sample sizes and Nbar must be positive and finite")
-        if not np.isfinite(d["baseline"]).all() or np.any(d["chisq"] < 0):
+        if not np.isfinite(baseline).all() or np.any(y < 0):
             raise ValueError("Invalid baseline or chi-squared response")
-        n = np.asarray(d["N"], dtype=np.float32)
-        total = np.asarray(d["baseline_sum"], dtype=np.float32)
-        y = np.asarray(d["chisq"], dtype=np.float32)
         positions[t, :size] = idx
         tile = features[t, :, :size]
         tile[0] = n
-        tile[1:3] = d["baseline"][:, :2].T
+        tile[1:3] = baseline[:, :2].T
         tile[3] = y
         tile[4] = total
-        np.maximum(d["w_ld"], 1, out=tile[5])
+        np.maximum(arrays["w_ld"], 1, out=tile[5])
         n64 = n.astype(np.float64)
         if ordered:
             projection = _project_ordered_rows(

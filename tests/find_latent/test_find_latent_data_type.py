@@ -45,7 +45,7 @@ def test_array_label_names_serialize_as_list():
     assert _serialize_label_names(np.asarray(["a", "b"])) == ["a", "b"]
 
 
-def test_find_common_hvg_accepts_gene_named_var_index(tmp_path, monkeypatch):
+def test_find_common_hvg_accepts_gene_named_var_index(tmp_path):
     genes = [f"gene_{i}" for i in range(400)]
     sample_paths = {}
     for sample_index in range(2):
@@ -56,14 +56,6 @@ def test_find_common_hvg_accepts_gene_named_var_index(tmp_path, monkeypatch):
         adata.write_h5ad(sample_path)
         sample_paths[f"sample_{sample_index}"] = sample_path
 
-    def fake_highly_variable_genes(adata, n_top_genes, subset, **kwargs):
-        adata.var["residual_variances"] = np.arange(adata.n_vars, dtype=float)
-        adata.var["highly_variable"] = np.arange(adata.n_vars) < n_top_genes
-
-    monkeypatch.setattr(
-        "gsMap.find_latent.st_process.sc.experimental.pp.highly_variable_genes",
-        fake_highly_variable_genes,
-    )
     params = SimpleNamespace(
         data_layer="X",
         feat_cell=300,

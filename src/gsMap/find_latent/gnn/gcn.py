@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+import scipy.sparse as sp
 import torch
 from scipy.spatial import cKDTree
 
@@ -47,9 +48,10 @@ def _canonicalize_nodes(
         stable_ids = np.asarray(stable_ids).astype(str)
         if stable_ids.shape != (n_nodes,):
             raise ValueError(f"stable_ids must have shape ({n_nodes},), got {stable_ids.shape}")
-        if np.unique(stable_ids).size != n_nodes:
-            raise ValueError("stable_ids must be unique")
         canonical_order = np.argsort(stable_ids, kind="stable")
+        ordered_ids = stable_ids[canonical_order]
+        if np.any(ordered_ids[1:] == ordered_ids[:-1]):
+            raise ValueError("stable_ids must be unique")
     else:
         # np.lexsort uses the last key as primary. Reverse the coordinate
         # columns so x, then y, then z, ... define the canonical order.
@@ -124,6 +126,14 @@ def _external_knn_indices(
     return selected
 
 
+def _unique_edges(edges: np.ndarray, n_nodes: int) -> np.ndarray:
+    """Sort directed edges by source then target and drop duplicates."""
+    keys = np.sort(edges[:, 0] * n_nodes + edges[:, 1])
+    if keys.size:
+        keys = keys[np.concatenate(([True], keys[1:] != keys[:-1]))]
+    return np.column_stack(np.divmod(keys, n_nodes)).astype(np.int64, copy=False)
+
+
 def build_spatial_graph(
     coords: np.ndarray,
     n_neighbors: int,
@@ -175,57 +185,7 @@ def build_spatial_graph(
     if undirected:
         edges = np.concatenate((edges, edges[:, ::-1]), axis=0)
 
-    return np.unique(edges, axis=0).astype(np.int64, copy=False)
-
-
-def build_legacy_spatial_graph(
-    coords: np.ndarray, query_neighbors: int = 10, undirected: bool = True
-) -> np.ndarray:
-    """Reproduce the historical graph implementation for impact analysis.
-
-    ``query_neighbors`` includes the focal node and, when ``undirected=True``,
-    unordered pairs are collapsed to only the lower-index-to-higher-index edge.
-    This function intentionally retains the defect and must not be used as a
-    production default.
-    """
-
-    coords = np.ascontiguousarray(coords, dtype=np.float32)
-    n_nodes = coords.shape[0]
-    if n_nodes == 0:
-        return np.empty((0, 2), dtype=np.int64)
-    query_neighbors = min(query_neighbors, n_nodes)
-    tree = cKDTree(coords, balanced_tree=True, compact_nodes=True)
-    _, indices = tree.query(coords, k=query_neighbors, workers=-1)
-    if query_neighbors == 1:
-        indices = indices[:, None]
-
-    source = np.repeat(np.arange(n_nodes), query_neighbors)
-    target = indices.reshape(-1)
-    if undirected:
-        all_edges = np.column_stack(
-            [np.concatenate([source, target]), np.concatenate([target, source])]
-        )
-        edge_set = {tuple(sorted([i, j])) for i, j in all_edges}
-        return np.asarray(list(edge_set), dtype=np.int64).reshape(-1, 2)
-    return np.column_stack([source, target]).astype(np.int64)
-
-
-def build_legacy_query_symmetric_graph(
-    coords: np.ndarray, query_neighbors: int = 10
-) -> np.ndarray:
-    """Symmetrize the exact historical query result while excluding self.
-
-    With the historical default ``query_neighbors=10``, this normally selects
-    nine external neighbors. It is the G1 arm that isolates the direction bug
-    from the subsequent change to ten explicit external neighbors.
-    """
-
-    directed = build_legacy_spatial_graph(
-        coords, query_neighbors=query_neighbors, undirected=False
-    )
-    directed = directed[directed[:, 0] != directed[:, 1]]
-    bidirectional = np.concatenate((directed, directed[:, ::-1]), axis=0)
-    return np.unique(bidirectional, axis=0).astype(np.int64, copy=False)
+    return _unique_edges(edges, n_nodes)
 
 
 def build_radius_spatial_graph(
@@ -500,8 +460,7 @@ def build_section_aware_3d_graph(
     edges = canonical_order[canonical_edges]
     if undirected:
         edges = np.concatenate((edges, edges[:, ::-1]), axis=0)
-    edges = np.unique(edges, axis=0).astype(np.int64, copy=False)
-    return SpatialGraph(edges, None)
+    return SpatialGraph(_unique_edges(edges, coords.shape[0]), None)
 
 
 def build_sectionwise_2d_graph(
@@ -559,8 +518,7 @@ def build_sectionwise_2d_graph(
     edges = canonical_order[np.concatenate(edge_blocks)]
     if undirected:
         edges = np.concatenate((edges, edges[:, ::-1]), axis=0)
-    edges = np.unique(edges, axis=0).astype(np.int64, copy=False)
-    return SpatialGraph(edges, None)
+    return SpatialGraph(_unique_edges(edges, coords.shape[0]), None)
 
 
 def build_graph_for_mode(
@@ -573,15 +531,11 @@ def build_graph_for_mode(
     section_labels: np.ndarray | None = None,
     section_order: np.ndarray | None = None,
 ) -> SpatialGraph:
-    """Dispatch graph construction for production and revision experiment arms."""
+    """Build the spatial graph selected by ``graph_mode``."""
 
     mode = mode.lower()
     if mode == "symmetric_knn":
         return SpatialGraph(build_spatial_graph(coords, n_neighbors, stable_ids=stable_ids), None)
-    if mode == "legacy_bug":
-        return SpatialGraph(build_legacy_spatial_graph(coords, n_neighbors), None)
-    if mode == "legacy_symmetric":
-        return SpatialGraph(build_legacy_query_symmetric_graph(coords, n_neighbors), None)
     if mode in {"radius", "weighted_radius"}:
         if radius is None:
             raise ValueError(f"graph_radius is required for graph_mode={mode!r}")
@@ -615,9 +569,8 @@ def build_graph_for_mode(
     if mode == "no_graph":
         return SpatialGraph(np.empty((0, 2), dtype=np.int64), None)
     raise ValueError(
-        "graph_mode must be one of symmetric_knn, legacy_bug, "
-        "legacy_symmetric, radius, weighted_radius, sectionwise_2d, "
-        "section_aware_3d, or no_graph"
+        "graph_mode must be one of symmetric_knn, radius, weighted_radius, "
+        "sectionwise_2d, section_aware_3d, or no_graph"
     )
 
 
@@ -626,12 +579,8 @@ def _normalize_edges(
     edge_weight: torch.Tensor | None,
     num_nodes: int,
     dtype: torch.dtype,
-    legacy: bool,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Add one self-loop per node and normalize source-to-target edge weights."""
-    if legacy and edge_weight is not None:
-        raise ValueError("Legacy normalization supports only unweighted edges")
-
     source, target = edge_index
     external = source != target
     nodes = torch.arange(num_nodes, device=edge_index.device)
@@ -646,15 +595,42 @@ def _normalize_edges(
 
     source, target = edges
     degree = weights.new_zeros(num_nodes)
-    degree.scatter_add_(0, source if legacy else target, weights)
-    if legacy:
-        # Reproduce the original directed graph's source degrees and rounding.
-        norm = (degree[source] * degree[target]).pow(-0.5)
-        return edges, norm.masked_fill_(norm == float("inf"), 0)
-
+    degree.scatter_add_(0, target, weights)
     inv_sqrt = degree.pow_(-0.5)
     inv_sqrt.masked_fill_(inv_sqrt == float("inf"), 0)
     return edges, inv_sqrt[source] * weights * inv_sqrt[target]
+
+
+def _adjacency_tensor(
+    edge_index: torch.Tensor,
+    edge_weight: torch.Tensor | None,
+    num_nodes: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Return the normalized target-by-source adjacency with sorted unique entries."""
+    edge_index, normalized_weight = _normalize_edges(edge_index, edge_weight, num_nodes, dtype)
+    return torch.sparse_coo_tensor(
+        edge_index.flip(0),
+        normalized_weight,
+        size=(num_nodes, num_nodes),
+        device=edge_index.device,
+        dtype=dtype,
+        check_invariants=True,
+    ).coalesce()
+
+
+def normalized_adjacency(graph: SpatialGraph, num_nodes: int) -> sp.csr_matrix:
+    """Return the float32 matrix applied by one :class:`GCN` hop."""
+    weights = None if graph.weights is None else torch.from_numpy(graph.weights).float()
+    adjacency = _adjacency_tensor(
+        torch.from_numpy(graph.edges.T).long(), weights, num_nodes, torch.float32
+    )
+    targets, sources = adjacency.indices().numpy()
+    indptr = np.concatenate(([0], np.cumsum(np.bincount(targets, minlength=num_nodes))))
+    return sp.csr_matrix(
+        (adjacency.values().numpy(), sources.astype(np.int32), indptr),
+        shape=(num_nodes, num_nodes),
+    )
 
 
 class GCN(torch.nn.Module):
@@ -669,21 +645,8 @@ class GCN(torch.nn.Module):
         x: torch.Tensor,
         edge_index: torch.Tensor,
         edge_weight: torch.Tensor | None = None,
-        legacy_normalization: bool = False,
     ) -> torch.Tensor:
-        edge_index, normalized_weight = _normalize_edges(
-            edge_index, edge_weight, x.size(0), x.dtype, legacy_normalization
-        )
-
-        adjacency = torch.sparse_coo_tensor(
-            edge_index.flip(0),
-            normalized_weight,
-            size=(x.size(0), x.size(0)),
-            device=x.device,
-            dtype=x.dtype,
-            check_invariants=True,
-        ).coalesce()
-
+        adjacency = _adjacency_tensor(edge_index, edge_weight, x.size(0), x.dtype)
         xs = [x]
         for _ in range(self.K):
             xs.append(torch.sparse.mm(adjacency, xs[-1]))

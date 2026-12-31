@@ -43,8 +43,7 @@ class FindLatentModelConfig:
         typer.Option(
             help=(
                 "Spatial graph mode: symmetric_knn (default), radius, weighted_radius, "
-                "sectionwise_2d, section_aware_3d, no_graph, or revision-only "
-                "legacy_bug/legacy_symmetric"
+                "sectionwise_2d, section_aware_3d, or no_graph"
             ),
             case_sensitive=False,
         ),
@@ -292,8 +291,6 @@ class FindLatentRepresentationsConfig(
             "sectionwise_2d",
             "section_aware_3d",
             "no_graph",
-            "legacy_bug",
-            "legacy_symmetric",
         }
         if self.graph_mode not in allowed_graph_modes:
             raise ValueError(
@@ -316,12 +313,6 @@ class FindLatentRepresentationsConfig(
             not math.isfinite(self.graph_z_scale) or self.graph_z_scale <= 0
         ):
             raise ValueError("graph_z_scale must be positive for section_aware_3d mode")
-        if self.graph_mode.startswith("legacy_"):
-            logger.warning(
-                "graph_mode=%s is retained only for revision impact analysis; "
-                "n_neighbors is interpreted as the historical KD-tree query count",
-                self.graph_mode,
-            )
 
         # Define input options
         input_options = {

@@ -44,7 +44,7 @@ Requires pre-generated SNP-gene weight matrix and LD weights.
 | `--latent-representation-cell <str>` | Key for cell identity embedding in obsm  [default: emb_cell] |
 | `--high-quality-cell-qc / --no-high-quality-cell-qc` | Opt in to annotation module-score QC (not sequencing-quality QC). Computes DEGs and module scores; disabled by default.  [default: no-high-quality-cell-qc] |
 | `--n-neighbors <int range>` | Number of external neighbors for corrected LGCN graphs  [default: 10; 1<=x<=50] |
-| `--graph-mode <str>` | Spatial graph mode: symmetric_knn (default), radius, weighted_radius, sectionwise_2d, section_aware_3d, no_graph, or revision-only legacy_bug/legacy_symmetric  [default: symmetric_knn] |
+| `--graph-mode <str>` | Spatial graph mode: symmetric_knn (default), radius, weighted_radius, sectionwise_2d, section_aware_3d, or no_graph  [default: symmetric_knn] |
 | `--graph-radius <float range>` | Physical radius for radius graph modes  [x>=0.0] |
 | `--graph-sigma <float range>` | Gaussian sigma for weighted-radius edges  [x>=0.0] |
 | `--graph-z-scale <float range>` | Multiplier converting the stored z coordinate to the physical XY units for section_aware_3d graphs  [default: 1.0; x>=0.0] |
@@ -140,7 +140,7 @@ This step:
 | `--high-quality-cell-qc / --no-high-quality-cell-qc` | Opt in to annotation module-score QC (not sequencing-quality QC). Computes DEGs and module scores; disabled by default.  [default: no-high-quality-cell-qc] |
 | `--feat-cell <int range>` | Number of top variable features to retain  [default: 2000; 100<=x<=10000] |
 | `--n-neighbors <int range>` | Number of external neighbors for corrected LGCN graphs  [default: 10; 1<=x<=50] |
-| `--graph-mode <str>` | Spatial graph mode: symmetric_knn (default), radius, weighted_radius, sectionwise_2d, section_aware_3d, no_graph, or revision-only legacy_bug/legacy_symmetric  [default: symmetric_knn] |
+| `--graph-mode <str>` | Spatial graph mode: symmetric_knn (default), radius, weighted_radius, sectionwise_2d, section_aware_3d, or no_graph  [default: symmetric_knn] |
 | `--graph-radius <float range>` | Physical radius for radius graph modes  [x>=0.0] |
 | `--graph-sigma <float range>` | Gaussian sigma for weighted-radius edges  [x>=0.0] |
 | `--graph-z-scale <float range>` | Multiplier converting the stored z coordinate to the physical XY units for section_aware_3d graphs  [default: 1.0; x>=0.0] |

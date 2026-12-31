@@ -62,6 +62,10 @@ def _write_rank_fixture(path, *, include_counts: bool = True) -> None:
     adata.write_h5ad(path)
 
 
+def _dense(section_rows, block_rows=2):
+    return np.vstack([block.toarray() for block in section_rows.blocks(block_rows)])
+
+
 def _expected_full_load(path, keep: np.ndarray, sample_name: str, slice_id: int):
     expected = ad.read_h5ad(path)
     expected.obs["slice_id"] = slice_id
@@ -100,13 +104,10 @@ def test_selective_reader_matches_full_anndata_semantics(tmp_path, monkeypatch):
 
     assert result.matrix_source == "layers/counts"
     assert result.gene_order_aligned is False
-    assert "/layers/counts" in read_paths
-    assert "/X" not in read_paths
-    assert "/raw" not in read_paths
-    assert "/var" not in read_paths
+    assert set(read_paths) <= {"/obs", "/obsm"}
     assert result.var_names == expected.var_names.tolist()
     pd.testing.assert_frame_equal(result.obs, expected.obs)
-    np.testing.assert_array_equal(result.X.toarray(), expected.layers["counts"].toarray())
+    np.testing.assert_array_equal(_dense(result.X), expected.layers["counts"].toarray())
     assert set(result.obsm) == set(expected.obsm)
     np.testing.assert_array_equal(result.obsm["array_embedding"], expected.obsm["array_embedding"])
     pd.testing.assert_frame_equal(result.obsm["frame_embedding"], expected.obsm["frame_embedding"])
@@ -127,7 +128,7 @@ def test_selective_reader_falls_back_to_x(tmp_path):
     )
 
     assert result.matrix_source == "X"
-    np.testing.assert_array_equal(result.X.toarray(), ad.read_h5ad(path).X.toarray())
+    np.testing.assert_array_equal(_dense(result.X), ad.read_h5ad(path).X.toarray())
 
 
 def test_x_configuration_never_selects_a_layer_named_x(tmp_path):
@@ -148,7 +149,7 @@ def test_x_configuration_never_selects_a_layer_named_x(tmp_path):
     )
 
     assert result.matrix_source == "X"
-    np.testing.assert_array_equal(result.X.toarray(), adata.X.toarray())
+    np.testing.assert_array_equal(_dense(result.X), adata.X.toarray())
 
 
 def test_equal_duplicate_gene_orders_are_rejected():
@@ -190,7 +191,7 @@ def test_selective_reader_aligns_identical_genes_in_a_different_order(tmp_path):
     original_counts = ad.read_h5ad(path).layers["counts"].toarray()
     assert result.gene_order_aligned is True
     assert result.var_names == list(expected_var_names)
-    np.testing.assert_array_equal(result.X.toarray(), original_counts[:, [2, 0, 1]])
+    np.testing.assert_array_equal(_dense(result.X), original_counts[:, [2, 0, 1]])
 
 
 def test_selective_reader_rejects_true_gene_set_mismatch(tmp_path):

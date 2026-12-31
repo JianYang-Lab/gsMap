@@ -11,10 +11,10 @@ from pathlib import Path
 import anndata as ad
 import h5py
 import numpy as np
-import scipy.sparse as sp
-from anndata.io import read_elem, sparse_dataset
+from anndata.io import read_elem, sparse_dataset, write_elem
 
 from gsMap.config.utils import h5ad_index_length
+from gsMap.utils.csr_rows import read_csr_rows, select_columns, stack_rows
 from gsMap.utils.expression_qc import canonical_expression_block
 from gsMap.utils.h5ad import read_obsm_rows
 
@@ -44,6 +44,31 @@ def qc_contract(path, params):
         "min_counts": getattr(params, "cell_qc_min_counts", None),
         "gene_exclusion": GENE_EXCLUSION,
     }
+
+
+def _write_csr(group, key, blocks, shape, row_sums=None):
+    """Append CSR blocks to one AnnData ``csr_matrix`` element."""
+    node = group.create_group(key)
+    node.attrs.update({"encoding-type": "csr_matrix", "encoding-version": "0.1.0"})
+    node.attrs["shape"] = shape
+    lengths = []
+    size = 0
+    for block in blocks:
+        if not lengths:
+            for name, dtype in (("data", block.dtype), ("indices", np.int32)):
+                node.create_dataset(name, (0,), dtype, maxshape=(None,), chunks=(65536,))
+        stop = size + block.nnz
+        for name in ("data", "indices"):
+            node[name].resize((stop,))
+            node[name][size:stop] = getattr(block, name)
+        size = stop
+        lengths.append(np.diff(block.indptr))
+        if row_sums is not None:
+            row_sums.append(np.asarray(block.sum(axis=1)).ravel())
+    indptr = np.concatenate(([0], np.cumsum(np.concatenate(lengths), dtype=np.int64)))
+    if size <= np.iinfo(np.int32).max:
+        indptr = indptr.astype(np.int32)
+    node.create_dataset("indptr", data=indptr, maxshape=(None,))
 
 
 class SectionDataSource:
@@ -100,21 +125,28 @@ class SectionDataSource:
         # layer once per load instead; no dense matrix or unrelated layers.
         return read_elem(node).tocsr()
 
-    def _blocks(self, matrix, rows, columns):
+    def _raw_blocks(self, matrix, rows, columns):
+        """Yield column-selected blocks for sorted distinct rows."""
         for start in range(0, len(rows), self.chunk_rows):
-            indices = rows[start : start + self.chunk_rows]
-            ordered, inverse = np.unique(indices, return_inverse=True)
-            block = canonical_expression_block(sp.csr_matrix(matrix[ordered])[:, columns])[inverse]
-            yield indices, block
+            block = read_csr_rows(matrix, rows[start : start + self.chunk_rows], self.chunk_rows)
+            yield select_columns(block, columns)
 
-    def _scan(self, matrix, *, collect):
+    def _blocks(self, matrix, rows, columns):
+        """Yield canonical expression blocks for sorted distinct rows."""
+        for block in self._raw_blocks(matrix, rows, columns):
+            yield canonical_expression_block(block, copy=False)
+
+    def _scan(self, matrix):
+        """Compute cell QC while yielding the retained rows of every block."""
         self.n_genes = np.zeros(self.n_source_rows, dtype=np.int32)
         self.total_counts = np.zeros(self.n_source_rows, dtype=np.float64)
         self.reasons = np.zeros(self.n_source_rows, dtype=np.uint8)
         all_integer = True
-        parts = []
-        for rows, block in self._blocks(matrix, np.arange(self.n_source_rows), self.gene_columns):
-            all_integer &= bool(np.equal(block.data, np.floor(block.data)).all())
+        start = 0
+        for block in self._blocks(matrix, np.arange(self.n_source_rows), self.gene_columns):
+            rows = slice(start, start + block.shape[0])
+            start = rows.stop
+            all_integer = all_integer and bool(np.equal(block.data, np.floor(block.data)).all())
             self.n_genes[rows] = np.diff(block.indptr)
             self.total_counts[rows] = np.asarray(block.sum(axis=1, dtype=np.float64)).ravel()
             self.reasons[rows] |= np.where(
@@ -127,8 +159,8 @@ class SectionDataSource:
                 self.reasons[rows] |= np.where(
                     self.total_counts[rows] < self.contract["min_counts"], LOW_COUNTS, 0
                 ).astype(np.uint8)
-            if collect:
-                parts.append(block[self.reasons[rows] == 0])
+            retained = self.reasons[rows] == 0
+            yield block if retained.all() else block[retained]
         named_counts = self.layer in {"count", "counts", "raw_counts", "impute_count"}
         if named_counts and not all_integer:
             raise ValueError(f"Cell QC {self.path.stem}: count layer must be integer-valued")
@@ -146,7 +178,21 @@ class SectionDataSource:
             len(self.keep_indices),
             self.n_source_rows,
         )
-        return sp.vstack(parts, format="csr") if collect else None
+
+    def iter_expression(self):
+        """Yield canonical expression blocks of the retained cells with bounded reads.
+
+        The first pass also establishes the QC population, so ``keep_indices`` and
+        ``is_count_data`` are available once the iterator is exhausted.
+        """
+        self._assert_unchanged()
+        with h5py.File(self.path, "r") as handle:
+            matrix = self._matrix(handle)
+            if self.keep_indices is None:
+                yield from self._scan(matrix)
+            else:
+                self._validate_population()
+                yield from self._blocks(matrix, self.keep_indices, self.gene_columns)
 
     def _validate_population(self):
         if len(self.keep_indices) < 2:
@@ -206,8 +252,8 @@ class SectionDataSource:
     def _ensure_population(self):
         self._assert_unchanged()
         if self.keep_indices is None:
-            with h5py.File(self.path, "r") as handle:
-                self._scan(self._matrix(handle), collect=False)
+            for _ in self.iter_expression():
+                pass
         # A previous failed load must not make an invalid population reusable.
         self._validate_population()
 
@@ -220,71 +266,108 @@ class SectionDataSource:
         obs[SOURCE_NAME] = obs.index.astype(str)
         return obs
 
-    def load(self, *, genes=None, all_obsm=False, original_rows=None):
-        self._assert_unchanged()
+    def _gene_positions(self, genes):
+        if genes is None:
+            return np.arange(len(self.var))
+        positions = self.var.index.get_indexer(genes)
+        if (positions < 0).any():
+            raise ValueError(f"Requested genes absent from {self.path}")
+        return positions
+
+    def annotations(self, *, genes=None, all_obsm=True, original_rows=None):
+        """Return obs, var, obsm and uns of retained cells without any expression matrix."""
+        self._ensure_population()
+        rows = (
+            self.keep_indices
+            if original_rows is None
+            else np.asarray(original_rows, dtype=np.int64)
+        )
+        self.filtered_positions(rows)
+        positions = self._gene_positions(genes)
         with h5py.File(self.path, "r") as handle:
-            matrix = self._matrix(handle)
-            if self.keep_indices is None:
-                expression = self._scan(matrix, collect=genes is None and original_rows is None)
-            else:
-                expression = None
-            rows = (
-                self.keep_indices
-                if original_rows is None
-                else np.asarray(original_rows, dtype=np.int64)
-            )
-            self.filtered_positions(rows)
-            positions = (
-                np.arange(len(self.var)) if genes is None else self.var.index.get_indexer(genes)
-            )
-            if (positions < 0).any():
-                raise ValueError(f"Requested genes absent from {self.path}")
-            if expression is None:
-                expression = sp.vstack(
-                    [
-                        block
-                        for _, block in self._blocks(matrix, rows, self.gene_columns[positions])
-                    ],
-                    format="csr",
-                )
             obs = read_elem(handle["obs"]).iloc[rows].copy()
             obsm_keys = list(handle.get("obsm", {})) if all_obsm else [self.spatial_key]
-            # Preserve other expression layers in training/output H5ADs. In
-            # particular, normalized X must not silently discard a counts layer
-            # needed by standalone latent2gene. Graph-only reads omit these.
-            layers = {}
-            if all_obsm:
-                ordered_rows, inverse = np.unique(rows, return_inverse=True)
-                for name, node in handle.get("layers", {}).items():
-                    if name == self.layer:
-                        continue
-                    other = self._matrix_node(node)
-                    blocks = [
-                        sp.csr_matrix(other[ordered_rows[start : start + self.chunk_rows]])[
-                            :, self.gene_columns[positions]
-                        ]
-                        for start in range(0, len(ordered_rows), self.chunk_rows)
-                    ]
-                    layers[name] = sp.vstack(blocks, format="csr")[inverse]
-                uns = read_elem(handle["uns"]) if "uns" in handle else {}
-            else:
-                uns = {}
+            uns = read_elem(handle["uns"]) if all_obsm and "uns" in handle else {}
         obs[SOURCE_ROW] = rows
         obs[SOURCE_NAME] = obs.index.astype(str)
         obs["cell_qc_n_genes"] = self.n_genes[rows]
         obs["cell_qc_total_counts"] = self.total_counts[rows]
         result = ad.AnnData(
-            X=expression,
             obs=obs,
             var=self.var.iloc[positions].copy(),
             obsm=read_obsm_rows(self.path, obsm_keys, rows),
-            layers=layers,
             uns=uns,
         )
-        if self.layer != "X":
-            result.layers[self.layer] = result.X
         result.uns["cell_qc"] = self.summary()
         return result
+
+    def coordinates(self):
+        """Return the spatial coordinates of the retained cells."""
+        self._ensure_population()
+        return np.asarray(
+            read_obsm_rows(self.path, [self.spatial_key], self.keep_indices)[self.spatial_key]
+        )
+
+    def _other_layers(self, handle):
+        return {
+            name: self._matrix_node(node)
+            for name, node in handle.get("layers", {}).items()
+            if name != self.layer
+        }
+
+    def load(self, *, genes=None, all_obsm=False, original_rows=None):
+        """Load retained cells, optionally restricted to ``genes`` or source rows.
+
+        ``all_obsm`` also preserves other expression layers in training/output H5ADs.
+        In particular, normalized X must not silently discard a counts layer needed by
+        standalone latent2gene. Graph-only reads omit these.
+        """
+        result = self.annotations(genes=genes, all_obsm=all_obsm, original_rows=original_rows)
+        rows = result.obs[SOURCE_ROW].to_numpy()
+        targets = np.argsort(rows, kind="stable")
+        rows = rows[targets]
+        columns = self.gene_columns[self._gene_positions(genes)]
+        with h5py.File(self.path, "r") as handle:
+            result.X = stack_rows(list(self._blocks(self._matrix(handle), rows, columns)), targets)
+            if all_obsm:
+                for name, matrix in self._other_layers(handle).items():
+                    result.layers[name] = stack_rows(
+                        list(self._raw_blocks(matrix, rows, columns)), targets
+                    )
+        if self.layer != "X":
+            result.layers[self.layer] = result.X
+        return result
+
+    def write_h5ad(self, path, annotated, genes, *, depth):
+        """Write ``annotated`` plus the retained expression of ``genes``, block by block.
+
+        The file equals ``AnnData.write_h5ad`` of the loaded section. ``depth`` adds
+        the row sums of the written data layer to ``obs``.
+        """
+        rows, columns = self.keep_indices, self.gene_columns[self._gene_positions(genes)]
+        if depth:
+            annotated.obs = annotated.obs.drop(columns="depth", errors="ignore")
+        annotated.write_h5ad(path)
+        with h5py.File(self.path, "r") as handle, h5py.File(path, "r+") as output:
+            if "X" in output:
+                del output["X"]
+            totals = []
+            _write_csr(
+                output,
+                "X",
+                self._blocks(self._matrix(handle), rows, columns),
+                annotated.shape,
+                totals if depth else None,
+            )
+            layers = output["layers"]
+            if self.layer != "X":
+                output.copy(output["X"], layers, name=self.layer)
+            for name, matrix in self._other_layers(handle).items():
+                _write_csr(layers, name, self._raw_blocks(matrix, rows, columns), annotated.shape)
+            if depth:
+                obs = output["obs"]
+                write_elem(obs, "depth", np.concatenate(totals))
+                obs.attrs["column-order"] = [*annotated.obs.columns, "depth"]
 
     def _contract_params(self):
         from types import SimpleNamespace

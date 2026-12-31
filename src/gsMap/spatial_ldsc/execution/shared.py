@@ -75,13 +75,18 @@ def prepare_shared_traits(engine, traits):
         name, path, filename = item
         try:
             data = reference.prepare(engine.config, name, path) if reference else None
-            if data is None:
+            shared = data is not None
+            if not shared:
                 data, _ = prepare_trait_data(
                     engine.config, name, path, engine.baseline_ld, engine.w_ld, ref
                 )
             data = prepare_snp_data_for_blocks(data, engine.config.n_blocks)
             arrays = prepare_shared_trait_arrays(
-                data, name=name, filename=filename, n_ref=ref.n_obs
+                data,
+                name=name,
+                filename=filename,
+                n_ref=ref.n_obs,
+                reference=reference if shared else None,
             )
             return ordinal, name, arrays, None
         except Exception as error:
@@ -153,6 +158,7 @@ def _index_trait_union(prepared, n_ref):
             data["indices"] = inverse[data.pop("positions")]
     else:
         union = np.unique(np.concatenate([data["positions"] for data in prepared]))
+        union = union.astype(np.int64, copy=False)
         for data in prepared:
             data["indices"] = np.searchsorted(union, data.pop("positions")).astype(np.int32)
     return union
@@ -202,6 +208,7 @@ def run_shared_chunks(
     *,
     emit_header=True,
     progress_callback=None,
+    release_prepared=False,
 ):
     """Run a bounded reader → regression → per-trait writer pipeline.
 
@@ -209,8 +216,11 @@ def run_shared_chunks(
     outstanding trait groups separately to limit temporary moment storage.
     Readers are joined and consumers drained before backends/sources close,
     including on preparation, read, compute or write failure.
+    With release_prepared, the prepared list is emptied once the backend holds
+    its own layout of the trait arrays.
     """
     started = time.monotonic()
+    names = [data["name"] for data in prepared]
     writers = []
     inflight = deque()
     with ExitStack() as resources:
@@ -224,6 +234,8 @@ def run_shared_chunks(
                 moment_selector=_select_moments,
             )
         )
+        if release_prepared:
+            prepared.clear()
         logger.info("Shared regression backend: %s", backend.name)
         depth = _INFLIGHT_PREVIOUS_BATCHES + 1
         writer_options = {}
@@ -233,22 +245,22 @@ def run_shared_chunks(
             # When one spot batch already fills the group queue, only the
             # previous batch is needed to overlap output and computation.
             tile_traits = getattr(backend.moments, "tile_traits", config.ldsc_trait_batch_size)
-            if len(prepared) >= depth * tile_traits:
+            if len(names) >= depth * tile_traits:
                 depth = 2
             writer_options["output_batch_rows"] = 8192
         expected = source.cell_end - source.chunk_starts[0]
         progress = LDSCProgress(
             expected,
-            len(prepared),
+            len(names),
             len(source.chunk_starts),
             started=started,
             callback=progress_callback,
         )
         completed_cells = completed_chunks = 0
-        for data in prepared:
+        for name in names:
             writer = ResultWriter(
                 config,
-                data["name"],
+                name,
                 output_dir,
                 n_spots,
                 len(source.chunk_starts),
@@ -286,9 +298,9 @@ def run_shared_chunks(
         logger.info(
             "Shared LDSC completed %d cells × %d traits in %.2fs (%.1f cell-traits/s, including setup and writing)",
             expected,
-            len(prepared),
+            len(names),
             seconds,
-            expected * len(prepared) / seconds,
+            expected * len(names) / seconds,
         )
         return paths
 
@@ -308,6 +320,7 @@ def run_shared_engine(engine, traits):
                 sparse,
                 engine.output_dir,
                 engine.n_spots,
+                release_prepared=True,
             )
     if failures:
         raise RuntimeError(

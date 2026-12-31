@@ -557,6 +557,11 @@ def _find_homogeneous_spot_dual_embedding_batch_jit(
     return homogeneous_neighbors_array, selected_cell_sims, selected_niche_sims
 
 
+def _neighbor_matrices(n_rows: int, width: int, cell_dtype, niche_dtype):
+    """Allocate neighbor indices, cell similarities and niche similarities."""
+    return tuple(np.empty((n_rows, width), dtype) for dtype in (np.int32, cell_dtype, niche_dtype))
+
+
 def _find_homogeneous_3d_memory_efficient(
     emb_niche_masked_jax: np.ndarray,
     emb_indv_masked_jax: np.ndarray,
@@ -571,6 +576,7 @@ def _find_homogeneous_3d_memory_efficient(
     spatial_domain_similarity_threshold: float,
     hard_niche_filter: bool,
     find_homogeneous_batch_size: int,
+    output: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Stream candidate batches for per-section or global selection.
@@ -590,6 +596,7 @@ def _find_homogeneous_3d_memory_efficient(
         spatial_domain_similarity_threshold: Minimum similarity threshold for spatial domain embedding
         hard_niche_filter: Give candidates below the niche threshold zero weight.
         find_homogeneous_batch_size: Batch size for processing
+        output: Matrices to fill; allocated when omitted
 
     Returns:
         homogeneous_neighbors: Selected neighbors
@@ -599,10 +606,13 @@ def _find_homogeneous_3d_memory_efficient(
     n_rows = spatial_neighbors.shape[0]
     batch_size = find_homogeneous_batch_size
     total_slices = 1 + 2 * n_adjacent_slices
-    shape = (n_rows, total_slices * num_homogeneous_per_slice)
-    indices = np.empty(shape, dtype=np.int32)
-    cell_sims = np.empty(shape, dtype=all_emb_indv_norm_jax.dtype)
-    niche_sims = np.empty(shape, dtype=all_emb_niche_norm_jax.dtype)
+    if output is None:
+        output = _neighbor_matrices(
+            n_rows,
+            total_slices * num_homogeneous_per_slice,
+            all_emb_indv_norm_jax.dtype,
+            all_emb_niche_norm_jax.dtype,
+        )
 
     # Keep the large candidate matrix on the host. Each row is independent;
     # repeating a tail row avoids compiling a new kernel for each cell type.
@@ -668,7 +678,7 @@ def _find_homogeneous_3d_memory_efficient(
                 spatial_domain_similarity_threshold,
                 hard_niche_filter,
             )
-            for dest, values in zip((indices, cell_sims, niche_sims), results, strict=True):
+            for dest, values in zip(output, results, strict=True):
                 dest[start:stop, columns] = np.asarray(values).reshape(batch_size, -1)[
                     : stop - start
                 ]
@@ -687,7 +697,7 @@ def _find_homogeneous_3d_memory_efficient(
                 disable=not is_interactive_output(),
             ):
                 pass
-    return indices, cell_sims, niche_sims
+    return output
 
 
 def build_scrna_connectivity(
@@ -924,8 +934,9 @@ class ConnectivityMatrixBuilder:
         if cached is not None and cached[0] == cache_key:
             all_emb_niche_norm_jax, all_emb_indv_norm_jax = cached[1], cached[2]
         else:
-            all_emb_niche_norm_jax = jnp.array(emb_niche, dtype=jnp.float16)
-            all_emb_indv_norm_jax = jnp.array(emb_indv, dtype=jnp.float16)
+            # On CPU, JAX uses an aligned host matrix directly.
+            all_emb_niche_norm_jax = jnp.asarray(emb_niche, dtype=jnp.float16)
+            all_emb_indv_norm_jax = jnp.asarray(emb_indv, dtype=jnp.float16)
             # Keep the source arrays referenced so their ids cannot be reused.
             self._embedding_cache = (
                 cache_key,
@@ -964,12 +975,19 @@ class ConnectivityMatrixBuilder:
         )
         if prefetch:
             blocks = _prefetch_spatial_blocks(blocks)
-        output = None
+        output = _neighbor_matrices(
+            len(cell_indices),
+            self.config.total_homogeneous_neighbor_per_cell
+            if not per_slice
+            else (1 + 2 * n_adjacent_slices) * self.config.homogeneous_neighbors,
+            all_emb_indv_norm_jax.dtype,
+            all_emb_niche_norm_jax.dtype,
+        )
         with closing(blocks):
             for start, spatial_neighbors, _ in blocks:
                 stop = start + len(spatial_neighbors)
                 rows = cell_indices[start:stop]
-                selected = _find_homogeneous_3d_memory_efficient(
+                _find_homogeneous_3d_memory_efficient(
                     emb_niche_masked_jax=np.asarray(emb_niche[rows], dtype=np.float16),
                     emb_indv_masked_jax=np.asarray(emb_indv[rows], dtype=np.float16),
                     spatial_neighbors=spatial_neighbors,
@@ -990,15 +1008,7 @@ class ConnectivityMatrixBuilder:
                         == HomogeneousSelectionMode.HARD_NICHE_FILTER
                     ),
                     find_homogeneous_batch_size=self.find_homogeneous_batch_size,
+                    output=tuple(matrix[start:stop] for matrix in output),
                 )
-                if len(rows) == len(cell_indices):
-                    return selected
-                if output is None:
-                    output = tuple(
-                        np.empty((len(cell_indices), part.shape[1]), dtype=part.dtype)
-                        for part in selected
-                    )
-                for target, part in zip(output, selected, strict=True):
-                    target[start:stop] = part
-                del selected, spatial_neighbors
+                del spatial_neighbors
         return output

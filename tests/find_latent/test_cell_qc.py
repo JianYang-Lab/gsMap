@@ -12,9 +12,9 @@ from gsMap.find_latent.gnn.gcn import GCN
 from gsMap.find_latent.section_data import SectionDataSource, section_source
 from gsMap.find_latent.st_process import (
     InferenceData,
+    OrderedSectionGraphData,
     TrainingData,
     create_subsampled_adata,
-    load_ordered_section_graph_data,
     propagate_spatial_features,
 )
 
@@ -132,7 +132,7 @@ def test_sampling_reads_only_chosen_expression_rows(tmp_path, monkeypatch):
     sampled = create_subsampled_adata({"slice": path}, [2], params)
     assert len(calls) == 1
     assert len(calls[0]) == 2
-    np.testing.assert_array_equal(calls[0], sampled.obs["_gsmap_source_obs_index"])
+    np.testing.assert_array_equal(calls[0], np.sort(sampled.obs["_gsmap_source_obs_index"]))
 
 
 def test_output_preserves_counts_layer_for_independent_latent2gene(tmp_path):
@@ -199,7 +199,10 @@ def test_empty_section_and_unseen_original_rows_fail(tmp_path):
 
 
 class _Identity(torch.nn.Module):
-    def encode(self, x_list, batch):
+    def sample_noise(self, n_rows, batch_rows):
+        return None
+
+    def encode(self, x_list, batch, noise=None):
         return [x_list[0], x_list[1][:, :3]]
 
 
@@ -224,11 +227,17 @@ def test_training_graph_and_inference_share_filtered_population(tmp_path, mode):
         LabelEncoder().fit(list(paths)),
     )
     if mode == "section_aware_3d":
-        graph_data = load_ordered_section_graph_data(paths, ["g0", "g1", "g2"], params)
-        assert graph_data.expression.shape == (6, 3)
+        graph_data = OrderedSectionGraphData(paths, ["g0", "g1", "g2"], params)
         np.testing.assert_array_equal(graph_data.offsets, [0, 3, 6])
         expected, _ = propagate_spatial_features(
-            torch.from_numpy(graph_data.expression.toarray()),
+            torch.from_numpy(
+                np.vstack(
+                    [
+                        section_source(path, params).load(genes=["g0", "g1", "g2"]).X.toarray()
+                        for path in paths.values()
+                    ]
+                )
+            ),
             graph_data.coords,
             graph_data.stable_ids,
             params,
@@ -244,14 +253,10 @@ def test_training_graph_and_inference_share_filtered_population(tmp_path, mode):
             )
         ]
         torch.testing.assert_close(training.expression_gcn_merge, expected[rows])
-        outputs = dict(inference.infer_embedding_sections(paths))
-    else:
-        outputs = {
-            name: inference.infer_embedding_single(name, path) for name, path in paths.items()
-        }
-    for name, output in outputs.items():
-        np.testing.assert_array_equal(output.obs["_gsmap_source_obs_index"], [1, 3, 4])
-        assert output.obsm["emb_cell"].shape == (3, 3)
+    outputs = {name: niche for name, cell, niche in inference.iter_embeddings(paths)}
+    assert list(outputs) == list(paths)
+    for name, niche in outputs.items():
+        assert niche.shape == (3, 3)
         # Every sampled graph feature must agree with inference on the same QC graph.
         batch = sampled.obs.sample_name == name
         local_rows = section_source(paths[name], params).filtered_positions(
@@ -259,6 +264,6 @@ def test_training_graph_and_inference_share_filtered_population(tmp_path, mode):
         )
         np.testing.assert_allclose(
             training.expression_gcn_merge[batch.to_numpy(), :3],
-            output.obsm["emb_niche"][local_rows],
+            niche[local_rows],
             rtol=1e-6,
         )
