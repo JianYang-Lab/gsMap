@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
+import yaml
 
 from gsMap.config.base import ConfigWithAutoPaths
 from gsMap.config.gwas import trait_file_token, trait_labels
@@ -98,6 +99,12 @@ class QuickModeConfig(
                 self.latent_representation_niche = "emb_niche"
             if self.latent_representation_cell is None:
                 self.latent_representation_cell = "emb_cell"
+        elif (
+            self.start_step in ("spatial_ldsc", "cauchy", "report")
+            and self.latent_representation_niche is None
+        ):
+            # The report still shows the niche embedding that made the marker scores.
+            self.latent_representation_niche = self._recorded_niche_representation()
 
         # LDSC/Cauchy-only runs consume existing scores, not spatial coordinates.
         if self.requires_spatial_inputs:
@@ -117,6 +124,14 @@ class QuickModeConfig(
             self.start_step in ("spatial_ldsc", "cauchy")
             and self.stop_step in ("spatial_ldsc", "cauchy")
         )
+
+    def _recorded_niche_representation(self) -> str | None:
+        """Niche embedding key recorded by this project's latent2gene step, if any."""
+        try:
+            metadata = yaml.safe_load(Path(self.latent2gene_metadata_path).read_text())
+            return metadata["config"]["latent_representation_niche"]
+        except (OSError, yaml.YAMLError, KeyError, TypeError):
+            return None
 
     @property
     def _resumes_from_find_latent_outputs(self) -> bool:
@@ -220,6 +235,9 @@ def _report_visualization_config_matches(config: QuickModeConfig, verbose: bool 
     for key in ("plot_origin", "generate_multi_sample_plots", "legend_marker_size"):
         if hasattr(config, key):
             expected[key] = getattr(config, key)
+    # Regenerate a report that lacks the niche UMAP, but never drop one it has.
+    if niche := getattr(config, "latent_representation_niche", None):
+        expected["latent_representation_niche"] = niche
     if should_export_spatialvista(config):
         expected.update(
             export_spatialvista=True,

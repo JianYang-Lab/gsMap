@@ -164,6 +164,47 @@ def test_resume_at_latent2gene_uses_the_full_run_defaults(tmp_path, monkeypatch,
     assert explicit.high_quality_neighbor_filter is True
 
 
+@pytest.mark.parametrize("start_step", ["spatial_ldsc", "cauchy", "report"])
+@pytest.mark.parametrize(
+    ("recorded", "options", "expected"),
+    [
+        ("config: {latent_representation_niche: emb_niche}", {}, "emb_niche"),
+        ("config: {latent_representation_niche: X_spatial_pca}", {}, "X_spatial_pca"),
+        (
+            "config: {latent_representation_niche: emb_niche}",
+            {"latent_representation_niche": "mine"},
+            "mine",
+        ),
+        ("config: {latent_representation_niche: null}", {}, None),
+        ("config: {latent_representation_niche: emb_niche}", {"dataset_type": "scRNA"}, None),
+        ("outputs: {}", {}, None),
+        ("config: [not yaml", {}, None),
+        (None, {}, None),  # marker scores or LD scores made outside this project
+    ],
+)
+def test_later_start_keeps_the_niche_embedding_of_the_project(
+    tmp_path, start_step, recorded, options, expected
+):
+    from gsMap.config import QuickModeConfig
+
+    (tmp_path / "IQ.sumstats.gz").touch()
+    if recorded is not None:
+        metadata = tmp_path / "proj" / "latent_to_gene" / "metadata.yaml"
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text(recorded + "\n")
+    config = QuickModeConfig(
+        workdir=tmp_path,
+        project_name="proj",
+        h5ad_path=[_write_input(tmp_path / "s0.h5ad")],
+        annotation="celltype",
+        sumstats_config_dict={"IQ": tmp_path / "IQ.sumstats.gz"},
+        start_step=start_step,
+        use_gpu=False,
+        **options,
+    )
+    assert config.latent_representation_niche == expected
+
+
 def test_removed_rank_checkpoint_does_not_invalidate_final_outputs(tmp_path, monkeypatch):
     from gsMap.config import latent2gene_config
     from gsMap.latent2gene.memmap_io import MemMapDense

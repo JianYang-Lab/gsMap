@@ -24,6 +24,13 @@ Release notes on GitHub are generated from the section that matches each version
   preparation time for many traits. Results are unchanged.
 - The report no longer copies the complete trait table to build its metadata.
 
+### Fixes
+
+- Keep the niche UMAP in the report when quick mode starts at `spatial_ldsc`,
+  `cauchy` or `report`. These runs now use the niche embedding recorded by the
+  project's latent-to-gene step. Running such a command again also repairs a
+  report that lost its niche UMAP.
+
 ### Changes
 
 - Remove the `legacy_bug` and `legacy_symmetric` values of `--graph-mode`.

@@ -278,8 +278,7 @@ files listed in `find_latent_metadata.yaml`, including any converted gene
 symbols. This reuses the existing spatial LDSC results.
 ```
 
-For the {doc}`E16.5 tutorial <2d_tutorial/mouse_embryo>` project, the command is as
-follows. `--latent-representation-niche emb_niche` keeps the niche UMAP in the report:
+For the {doc}`E16.5 tutorial <2d_tutorial/mouse_embryo>` project, the command is:
 
 ```bash
 gsmap quick-mode \
@@ -290,7 +289,6 @@ gsmap quick-mode \
     --spatial-key spatial \
     --plot-origin lower \
     --start-step cauchy \
-    --latent-representation-niche emb_niche \
     --snp-gene-weight-adata-path resources/1000g-hc-grch38-v50-eur/snp_gene_weights.h5ad \
     --trait-name IQ \
     --sumstats-file example_data/example-traits/IQ.sumstats.gz

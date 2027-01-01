@@ -370,8 +370,6 @@ def test_refresh_command_reuses_the_tutorial_project(quick_mode_config):
     _, original = cli_settings(tutorial_code(REPO, "mouse-e16-mosta", "cli")[1])[0]
     _, refresh = cli_settings(commands[0])[0]
     assert refresh.pop("start_step") == "cauchy"
-    # Runs that start after latent2gene do not select the niche embedding themselves.
-    assert refresh.pop("latent_representation_niche") == "emb_niche"
     assert refresh.items() <= original.items()
     # The report must use the processed H5ADs, whose gene symbols are already converted.
     assert not {"h5ad_path", "h5ad_yaml", "h5ad_list_file"} & refresh.keys()

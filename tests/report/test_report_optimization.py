@@ -192,6 +192,17 @@ def test_report_completion_detects_changed_visualization_limits(tmp_path):
     config.downsampling_n_spots_2d = 100_000
     config.top_corr_genes = 50
     assert not _report_visualization_config_matches(config)
+    config.top_corr_genes = 10
+
+    # A report without the niche UMAP is regenerated; one that has it is never dropped.
+    config.latent_representation_niche = "emb_niche"
+    assert not _report_visualization_config_matches(config)
+    meta = json.loads((tmp_path / "report_meta.json").read_text())
+    meta["latent_representation_niche"] = "emb_niche"
+    (tmp_path / "report_meta.json").write_text(json.dumps(meta))
+    assert _report_visualization_config_matches(config)
+    config.latent_representation_niche = None
+    assert _report_visualization_config_matches(config)
 
 
 def test_diagnostics_reuse_shared_gene_only_when_origin_matches(tmp_path, monkeypatch):
