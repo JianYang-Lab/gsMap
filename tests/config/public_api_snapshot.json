@@ -201,7 +201,7 @@
    "hover_text_list": "None",
    "inference_chunk_size": "250000",
    "itermax": "100",
-   "latent_representation_cell": "'emb_cell'",
+   "latent_representation_cell": "None",
    "latent_representation_niche": "None",
    "ldsc_compute_workers": "None",
    "ldsc_gwas_cache_dir": "None",

@@ -65,6 +65,14 @@ class QuickModeConfig(
         typer.Option(help="Step to stop execution at (inclusive)", case_sensitive=False),
     ] = None
 
+    latent_representation_cell: Annotated[
+        str | None,
+        typer.Option(
+            help="Key for cell identity embedding in obsm. Defaults to emb_cell, or to the "
+            "project's own key when starting after latent2gene."
+        ),
+    ] = None
+
     def __post_init__(self):
         ConfigWithAutoPaths.__post_init__(self)
         validate_expression_contract(self, start_step=self.start_step)
@@ -93,18 +101,18 @@ class QuickModeConfig(
             self.high_quality_neighbor_filter = (
                 self.high_quality_neighbor_filter or self.high_quality_cell_qc
             )
-        if self.is_both_latent_and_gene_running or self._resumes_from_find_latent_outputs:
-            # Use dual embeddings if both steps are running
+        if self.start_step == "find_latent" or self._resumes_from_find_latent_outputs:
+            # find_latent writes both embeddings, and latent2gene then uses both.
             if self.latent_representation_niche is None:
                 self.latent_representation_niche = "emb_niche"
-            if self.latent_representation_cell is None:
-                self.latent_representation_cell = "emb_cell"
-        elif (
-            self.start_step in ("spatial_ldsc", "cauchy", "report")
-            and self.latent_representation_niche is None
-        ):
-            # The report still shows the niche embedding that made the marker scores.
-            self.latent_representation_niche = self._recorded_niche_representation()
+        elif self.start_step in ("spatial_ldsc", "cauchy", "report"):
+            # The report still shows the embeddings that made the marker scores.
+            recorded = self._recorded_latent2gene_settings()
+            for name in ("latent_representation_cell", "latent_representation_niche"):
+                if getattr(self, name) is None:
+                    setattr(self, name, recorded.get(name))
+        if self.latent_representation_cell is None:
+            self.latent_representation_cell = "emb_cell"
 
         # LDSC/Cauchy-only runs consume existing scores, not spatial coordinates.
         if self.requires_spatial_inputs:
@@ -125,13 +133,13 @@ class QuickModeConfig(
             and self.stop_step in ("spatial_ldsc", "cauchy")
         )
 
-    def _recorded_niche_representation(self) -> str | None:
-        """Niche embedding key recorded by this project's latent2gene step, if any."""
+    def _recorded_latent2gene_settings(self) -> dict:
+        """Settings recorded by this project's latent2gene step, empty if there are none."""
         try:
             metadata = yaml.safe_load(Path(self.latent2gene_metadata_path).read_text())
-            return metadata["config"]["latent_representation_niche"]
-        except (OSError, yaml.YAMLError, KeyError, TypeError):
-            return None
+            return dict(metadata["config"])
+        except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError):
+            return {}
 
     @property
     def _resumes_from_find_latent_outputs(self) -> bool:

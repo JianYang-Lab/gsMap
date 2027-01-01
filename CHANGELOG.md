@@ -26,10 +26,14 @@ Release notes on GitHub are generated from the section that matches each version
 
 ### Fixes
 
-- Keep the niche UMAP in the report when quick mode starts at `spatial_ldsc`,
-  `cauchy` or `report`. These runs now use the niche embedding recorded by the
-  project's latent-to-gene step. Running such a command again also repairs a
-  report that lost its niche UMAP.
+- Keep the UMAPs in the report when quick mode starts at `spatial_ldsc`,
+  `cauchy` or `report`. These runs now use the cell and niche embeddings
+  recorded by the project's latent-to-gene step, so custom embedding keys need
+  not be repeated. Running such a command again also repairs a report that lost
+  a UMAP. In Python, `latent_representation_cell` of `QuickModeConfig` is now
+  optional; it still resolves to `emb_cell`.
+- `quick-mode --stop-step find_latent` no longer fails when it writes the
+  embeddings.
 
 ### Changes
 

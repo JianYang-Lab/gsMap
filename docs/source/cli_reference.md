@@ -41,7 +41,7 @@ Requires pre-generated SNP-gene weight matrix and LD weights.
 | `--homolog-file <file>` | Path to homologous gene conversion file |
 | `--species <str>` | Species-symbol column in the homolog file (for example MOUSE_GENE_SYM) |
 | `--latent-representation-niche <str>` | Key for spatial niche embedding in obsm |
-| `--latent-representation-cell <str>` | Key for cell identity embedding in obsm  [default: emb_cell] |
+| `--latent-representation-cell <str>` | Key for cell identity embedding in obsm. Defaults to emb_cell, or to the project's own key when starting after latent2gene. |
 | `--high-quality-cell-qc / --no-high-quality-cell-qc` | Opt in to annotation module-score QC (not sequencing-quality QC). Computes DEGs and module scores; disabled by default.  [default: no-high-quality-cell-qc] |
 | `--n-neighbors <int range>` | Number of external neighbors for corrected LGCN graphs  [default: 10; 1<=x<=50] |
 | `--graph-mode <str>` | Spatial graph mode: symmetric_knn (default), radius, weighted_radius, sectionwise_2d, section_aware_3d, or no_graph  [default: symmetric_knn] |
